@@ -96,7 +96,12 @@ static void initGraphics(DB* db, int is_pal) {
 }
 
 int main(void) {
+#ifdef PSYZ_ARENA_TAG
+    // tags hold 24-bit arena offsets: OTs and primitives live in the arena
+    DB* db = Psyz_ArenaAlloc(2 * sizeof(DB));
+#else
     DB db[2];
+#endif
     DB* cdb;
     SVECTOR rotation = {0};
     VECTOR translation = {0, 0, (SCREEN_Z * 3) / 2, 0};

@@ -16,9 +16,15 @@
 #define SCREEN_WIDTH 256  // screen width
 #define SCREEN_HEIGHT 240 // screen height (240 NTSC, 256 PAL)
 
-GsOT myOT[2];                         // ordering table header
+GsOT myOT[2]; // ordering table header
+#ifdef PSYZ_ARENA_TAG
+// tags hold 24-bit arena offsets: allocated from the arena in initGraphics
+GsOT_TAG (*myOT_TAG)[1 << OT_LENGTH];
+PACKET (*GPUPacketArea)[PACKETMAX];
+#else
 GsOT_TAG myOT_TAG[2][1 << OT_LENGTH]; // ordering table unit
 PACKET GPUPacketArea[2][PACKETMAX];   // GPU packet data
+#endif
 
 u_long _ramsize = 0x00200000;   // force 2 megabytes of RAM
 u_long _stacksize = 0x00004000; // force 16 kilobytes of stack
@@ -27,6 +33,10 @@ static short CurrentBuffer = 0; // holds the current buffer number
 
 // inits the GPU
 static void initGraphics(int is_pal) {
+#ifdef PSYZ_ARENA_TAG
+    myOT_TAG = Psyz_ArenaAlloc(2 * sizeof(*myOT_TAG));
+    GPUPacketArea = Psyz_ArenaAlloc(2 * sizeof(*GPUPacketArea));
+#endif
     if (is_pal) {
         SetVideoMode(MODE_PAL);
         ResetGraph(0);

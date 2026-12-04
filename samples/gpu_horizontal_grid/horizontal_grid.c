@@ -31,7 +31,7 @@
 
 typedef struct {
     O_TAG;
-    u_long code[1];
+    PSYZ_GPU_WORD code[1];
 } DR_GRID;
 
 typedef union {
@@ -49,7 +49,11 @@ typedef struct {
     void* prim_tail;
 } DB;
 
+#ifdef PSYZ_ARENA_TAG
+static DB* db; // tags hold 24-bit arena offsets: allocated from the arena
+#else
 static DB db[2];
+#endif
 static DB* cdb;
 
 // 5x7 font 0-10
@@ -347,6 +351,9 @@ static void AddGuideLines(int y0, int y1) {
 static void InitGraphics(void) {
     int i;
 
+#ifdef PSYZ_ARENA_TAG
+    db = Psyz_ArenaAlloc(2 * sizeof(DB));
+#endif
     ResetGraph(0);
 
     SetDefDrawEnv(&db[0].draw, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
