@@ -65,6 +65,9 @@ static void zt_heap_free(void* ptr);
 #else
 #include <unistd.h>
 #endif
+#if defined(__3DS__)
+#include <sys/stat.h>
+#endif
 #endif
 
 #if defined(__GNUC__) && !defined(__clang__)
@@ -2334,6 +2337,8 @@ int ztest_main(int argc, char** argv) {
         if (f) {
             fclose(f);
             ztest_set_read_root("romfs:/");
+            // actual images go to expected/ in the working directory
+            mkdir("expected", 0777);
         }
     }
 #endif
