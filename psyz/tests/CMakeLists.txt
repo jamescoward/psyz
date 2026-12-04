@@ -36,6 +36,21 @@ target_link_libraries(${PROJECT_NAME} PRIVATE ztest psyz)
 if(IS_PPSSPP_EMU)
     target_compile_definitions(${PROJECT_NAME} PRIVATE IS_PPSSPP_EMU=1)
 endif()
+if(NINTENDO_3DS)
+    # the expected images travel in the .3dsx's romfs; ztest reads from
+    # romfs:/ when it finds the marker file
+    set(_romfs ${CMAKE_CURRENT_BINARY_DIR}/romfs)
+    file(GLOB_RECURSE _expected CONFIGURE_DEPENDS
+        ${CMAKE_CURRENT_SOURCE_DIR}/expected/*.png)
+    file(REMOVE_RECURSE ${_romfs})
+    file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/expected DESTINATION ${_romfs}
+         PATTERN "*.actual.png" EXCLUDE)
+    file(WRITE ${_romfs}/ztest.romfs "")
+    set_target_properties(${PROJECT_NAME} PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+        OUTPUT_NAME psyz_tests_3ds
+        PSYZ_3DS_ROMFS ${_romfs})
+endif()
 psyz_title(${PROJECT_NAME} "PsyZ Tests")
 
 if(PLATFORM_PSP)
