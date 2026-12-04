@@ -25,7 +25,11 @@ typedef struct DB {
     OT_TYPE ot[OTSIZE];
 } DB;
 
+#ifdef PSYZ_ARENA_TAG
+DB* db; // tags hold 24-bit arena offsets: allocated from the arena in main
+#else
 DB db[2];
+#endif
 DB* cdb;
 
 GsOT myOT[2];                         // ordering table header
@@ -103,6 +107,9 @@ int main(int argc, char* argv[]) {
     (void)argc;
     (void)argv;
     int nFrame = 0;
+#ifdef PSYZ_ARENA_TAG
+    db = Psyz_ArenaAlloc(2 * sizeof(DB));
+#endif
     initGraphics(0);
 
     FntLoad(960, 256); // load the font from the BIOS into the framebuffer

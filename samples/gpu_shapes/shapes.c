@@ -246,7 +246,12 @@ void AddShapes(DB* db, int shadingOff, int semiTranspOn) {
 }
 
 int main(void) {
+#ifdef PSYZ_ARENA_TAG
+    // tags hold 24-bit arena offsets: OTs and primitives live in the arena
+    DB* db = Psyz_ArenaAlloc(2 * sizeof(DB));
+#else
     DB db[2];
+#endif
     DB* cdb;
     int shadeOff = 0;
     int semiTransp = 0;

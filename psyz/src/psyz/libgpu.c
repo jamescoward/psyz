@@ -202,6 +202,41 @@ static void GPU_SyncIfPending(void) {
     }
 }
 
+#ifdef PSYZ_ARENA_TAG
+// Packets keep the PS1 layout: a 32-bit tag, then getlen() 32-bit GP0 words.
+// The queue holds one GP0 word per u_long, so 64-bit hosts widen each word.
+static void GPU_Enqueue(u_long* packets) {
+    P_TAG* p = (P_TAG*)packets;
+    gpu_busy = 1;
+    while (1) {
+        int len = getlen(p);
+        const u32* words = (const u32*)p + 1;
+        if (sizeof(u_long) == 4) {
+            if (len > 0) {
+                DispatchPackets((u_long*)words, len);
+            }
+        } else {
+            if (queue_len + len > (int)LEN(queue_buf)) {
+                INFOF("GPU queue full, flushing");
+                GPU_Flush();
+            }
+            for (int i = 0; i < len; i++) {
+                queue_buf[queue_len + i] = words[i];
+            }
+            queue_len += len;
+        }
+        if (isendprim(p)) {
+            break;
+        }
+        p = (P_TAG*)nextPrim(p);
+    }
+#ifdef __EMSCRIPTEN__
+    if (sizeof(u_long) == 4) {
+        Draw_FlushBuffer();
+    }
+#endif
+}
+#else
 static void GPU_Enqueue(u_long* packets) {
     DR_ENV* env = (DR_ENV*)packets;
     gpu_busy = 1;
@@ -258,6 +293,8 @@ static void GPU_Enqueue(u_long* packets) {
     }
 }
 
+#endif
+
 // Weird fix due to addque2 calling the callback with two u_long params
 static int GPU_EnqueueTrampoline(u_long p1, u_long p2) {
     GPU_Enqueue((u_long*)p1);
@@ -288,6 +325,17 @@ static int GPU_DataRead(RECT* rect, u_long* data) {
 }
 static int psyz_cwb(u32* data, s32 n) {
     gpu_busy = 1;
+#ifdef PSYZ_ARENA_TAG
+    if (sizeof(u_long) != 4 && n > 0) {
+        // DrawPrim passes the 32-bit words that follow the tag
+        u_long wide[256];
+        for (int i = 0; i < n && i < (int)LEN(wide); i++) {
+            wide[i] = data[i];
+        }
+        DispatchPackets(wide, n < (int)LEN(wide) ? n : (int)LEN(wide));
+        return 0;
+    }
+#endif
     if (n > 0) {
         DispatchPackets((u_long*)data, n);
     }

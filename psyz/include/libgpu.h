@@ -1,6 +1,9 @@
 #ifndef LIBGPU_H
 #define LIBGPU_H
 #include <psyz/types.h>
+#ifdef PSYZ_ARENA_TAG
+#include <psyz/arena.h>
+#endif
 
 /**
  * @file libgpu.h
@@ -128,7 +131,13 @@ extern int (*GPU_printf)(); /* printf() object */
 #define getcode(p) (u_char)(((P_TAG*)(p))->code)
 #define getaddr(p) (u_long)(((P_TAG*)(p))->addr)
 
-#ifdef __psyz
+#if defined(__psyz) && defined(PSYZ_ARENA_TAG)
+// the tag holds the low 24 bits of a pointer into the 16 MiB aligned arena
+#undef setaddr
+#define setaddr(p, _addr) (((P_TAG*)(p))->addr = PSYZ_ARENA_TAGADDR(_addr))
+#undef nextPrim
+#define nextPrim(p) PSYZ_ARENA_PTR(((P_TAG*)(p))->addr)
+#elif defined(__psyz)
 #undef nextPrim
 #define nextPrim(p) (void*)(((P_TAG*)(p))->addr)
 #else
@@ -204,7 +213,11 @@ typedef struct {
     int w, h; /**< Width and height of the rectangular area */
 } RECT32;
 
-#ifdef __psyz
+#if defined(__psyz) && defined(PSYZ_ARENA_TAG)
+// PS1 layout: one 32-bit word, 24-bit arena offset and 8-bit length
+#define O_TAG u32 tag
+#define OT_TYPE u32
+#elif defined(__psyz)
 #define O_TAG                                                                  \
     u_long tag;                                                                \
     u_long len
@@ -216,8 +229,16 @@ typedef struct {
 #define OT_TYPE u_long
 #endif
 
+// One GP0 word inside a packet. Packets are 32-bit words on the PS1 and with
+// PSYZ_ARENA_TAG; other PsyZ builds keep u_long for their 64-bit packet path.
+#if defined(__psyz) && defined(PSYZ_ARENA_TAG)
+#define PSYZ_GPU_WORD u32
+#else
+#define PSYZ_GPU_WORD u_long
+#endif
+
 typedef struct {
-#ifndef __psyz
+#if !defined(__psyz) || defined(PSYZ_ARENA_TAG)
     unsigned addr : 24;
     unsigned len : 8;
 #else
@@ -233,7 +254,7 @@ typedef struct {
 
 typedef struct {
     /* 0x00 */ O_TAG;
-    /* 0x4 */ u_long code[15];
+    /* 0x4 */ PSYZ_GPU_WORD code[15];
 } DR_ENV; /* Packed Drawing Environment, size = 0x40 */
 
 typedef struct {
@@ -406,7 +427,7 @@ typedef struct {
     short x0, y0;
     short x1, y1;
     short x2, y2;
-    u_long pad;
+    PSYZ_GPU_WORD pad;
 } LINE_F3; // 0x48
 
 typedef struct {
@@ -416,7 +437,7 @@ typedef struct {
     short x1, y1;
     short x2, y2;
     short x3, y3;
-    u_long pad;
+    PSYZ_GPU_WORD pad;
 } LINE_F4; // 0x4C
 
 typedef struct {
@@ -435,7 +456,7 @@ typedef struct {
     short x1, y1;
     u_char r2, g2, b2, p2;
     short x2, y2;
-    u_long pad;
+    PSYZ_GPU_WORD pad;
 } LINE_G3; // 0x58
 
 typedef struct {
@@ -448,7 +469,7 @@ typedef struct {
     short x2, y2;
     u_char r3, g3, b3, p3;
     short x3, y3;
-    u_long pad;
+    PSYZ_GPU_WORD pad;
 } LINE_G4; // 0x5C
 
 typedef struct {
@@ -524,43 +545,43 @@ typedef struct {
  */
 typedef struct {
     O_TAG;
-    u_long code[2];
+    PSYZ_GPU_WORD code[2];
 } DR_MODE; /* Drawing Mode */
 
 typedef struct {
     O_TAG;
-    u_long code[2];
+    PSYZ_GPU_WORD code[2];
 } DR_TWIN; /* Texture Window */
 
 typedef struct {
     O_TAG;
-    u_long code[2];
+    PSYZ_GPU_WORD code[2];
 } DR_AREA; /* Drawing Area */
 
 typedef struct {
     O_TAG;
-    u_long code[2];
+    PSYZ_GPU_WORD code[2];
 } DR_OFFSET; /* Drawing Offset */
 
 typedef struct {
     O_TAG;
-    u_long code[2];
+    PSYZ_GPU_WORD code[2];
 } DR_STP; /* STP bit update */
 
 typedef struct { /* MoveImage */
     O_TAG;
-    u_long code[5];
+    PSYZ_GPU_WORD code[5];
 } DR_MOVE;
 
 typedef struct { /* LoadImage */
     O_TAG;
-    u_long code[3];
-    u_long p[13];
+    PSYZ_GPU_WORD code[3];
+    PSYZ_GPU_WORD p[13];
 } DR_LOAD;
 
 typedef struct {
     O_TAG;
-    u_long code[1];
+    PSYZ_GPU_WORD code[1];
 } DR_TPAGE; /* Drawing TPage */
 
 /*

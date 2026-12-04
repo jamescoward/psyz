@@ -13,7 +13,23 @@ struct Font {
     /*0x2C*/ int unwrap;
 };
 
+#if defined(__psyz) && defined(PSYZ_ARENA_TAG)
+// FntFlush links the tile and the sprites with tags: keep them in the arena
+static struct Font* Font = NULL;
+static SPRT_8* sprt = NULL;
+#define FONT_COUNT FNT_MAX_ID
+static int FontArenaInit(void) {
+    if (!Font) {
+        Font = Psyz_ArenaAlloc(sizeof(struct Font) * FNT_MAX_ID);
+        sprt = Psyz_ArenaAlloc(sizeof(SPRT_8) * FNT_MAX_SPRT);
+    }
+    return 0;
+}
+#else
 static struct Font Font[FNT_MAX_ID] = {0};
+#define FONT_COUNT LEN(Font)
+#define FontArenaInit() 0
+#endif
 static int n_fonts_open = 0;
 static int dump_id = 0;
 static u8 font_data[] = {
@@ -235,7 +251,9 @@ static u8 font_data[] = {
 static s32 i_str = 0;
 static const char* D_800B7CBC[] = {"0123456789ABCDEF"};
 static char str[0x400];
+#if !defined(__psyz) || !defined(PSYZ_ARENA_TAG)
 static SPRT_8 sprt[0x400];
+#endif
 static u16 tpage;
 static u16 _padding;
 static u16 clut;
@@ -251,7 +269,8 @@ void FntLoad(int tx, int ty) {
     clut = LoadClut2((u_long*)font_data, tx, ty + 0x80);
     tpage = LoadTPage((u_long*)(font_data + 0x200), 0, 0, tx, ty, 0x80, 0x20);
     n_fonts_open = 0;
-    memset(Font, 0, sizeof(Font));
+    FontArenaInit();
+    memset(Font, 0, sizeof(struct Font) * FONT_COUNT);
 }
 
 #define FONT_TILE (*&Font[n_fonts_open].tile)
@@ -260,7 +279,8 @@ int FntOpen(int x, int y, int w, int h, int isbg, int n) {
     RECT rect;
     SPRT_8* sprites;
 
-    if (n_fonts_open >= LEN(Font)) {
+    FontArenaInit();
+    if (n_fonts_open >= FONT_COUNT) {
         return -1;
     }
     if (n_fonts_open == 0) {
@@ -321,6 +341,7 @@ u_long* FntFlush(int id) {
     r = 0x80;
     g = 0x80;
     b = 0x80;
+    FontArenaInit();
     if (id < 0 || id >= n_fonts_open) {
         id = dump_id;
         if (!Font[id].buffer) {
@@ -435,7 +456,7 @@ int FntPrint(const char* fmt, ...) {
     struct Font* font;
     int left;
 
-    if (dump_id < 0 || dump_id >= LEN(Font)) {
+    if (FontArenaInit() || dump_id < 0 || dump_id >= FONT_COUNT) {
         return -1;
     }
     font = &Font[dump_id];

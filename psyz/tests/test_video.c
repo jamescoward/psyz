@@ -352,7 +352,12 @@ typedef struct {
     int count;
 } Db;
 
+#ifdef PSYZ_ARENA_TAG
+// ordering tables and linked primitives must live in the arena
+static Db* db;
+#else
 static Db db[2];
+#endif
 
 static const zimage_cmp* NvCmp(void) {
     static zimage_cmp cmp;
@@ -379,6 +384,11 @@ ZTEST_SETUP(native) {
     RECT vram = {0, 0, 1024, 512};
     int i;
     zskip_targets("ps1");
+#ifdef PSYZ_ARENA_TAG
+    if (!db) {
+        db = Psyz_ArenaAlloc(2 * sizeof(Db));
+    }
+#endif
     Psyz_VideoSetDitheringMode(PSYZ_DITHER_OFF);
     Psyz_VideoSetInternalResolution(1);
     ResetGraph(0);
