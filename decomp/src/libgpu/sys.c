@@ -87,7 +87,20 @@ static struct Debug info = {0};
 int D_800B89A8[] = {1024, 1024, 1024, 1024, 1024};
 int D_800B89BC[] = {512, 1024, 1024, 512, 1024};
 u_long move_image[] = {(4 << 24) | 0xFFFFFF, 0x80000000, 0, 0, 0};
-#if __psyz
+#if defined(__psyz) && defined(PSYZ_ARENA_TAG)
+// ClearOTag links the last entry to this terminator, so it must sit in the
+// arena: a 4-word no-op packet that ends the list, allocated on first use.
+static u32* D_800B89E4_p = NULL;
+static u32* OtTerminator(void) {
+    if (!D_800B89E4_p) {
+        D_800B89E4_p = Psyz_ArenaAlloc(5 * sizeof(u32));
+        setlen(D_800B89E4_p, 4);
+        termPrim(D_800B89E4_p);
+    }
+    return D_800B89E4_p;
+}
+#define D_800B89E4 OtTerminator()
+#elif __psyz
 u_long D_800B89E4[] = {0xFFFFFF, 4, 0, 0, 0, 0};
 #else
 u_long D_800B89E4[] = {(4 << 24) | 0xFFFFFF, 0, 0, 0, 0};
@@ -274,7 +287,12 @@ int MoveImage(RECT* rect, int x, int y) {
     if (!rect->w || !rect->h) {
         return -1;
     }
-#if __psyz
+#if defined(__psyz) && defined(PSYZ_ARENA_TAG)
+#define MOVE_IMAGE_DATA_INDEX 2
+    u32 move_image[5] = {0, 0x80000000, 0, 0, 0};
+    setlen(move_image, 4);
+    termPrim(move_image);
+#elif __psyz
 #define MOVE_IMAGE_DATA_INDEX 3
     u_long move_image[6] = {0, 0, 0, 0, 0, 0};
     setlen(move_image, 4);
@@ -487,7 +505,11 @@ void SetDrawMode(DR_MODE* p, int dfe, int dtd, int tpage, RECT* tw) {
 }
 
 void SetDrawEnv(DR_ENV* dr_env, DRAWENV* env) {
+#if defined(__psyz) && defined(PSYZ_ARENA_TAG)
+#define PUSH_CODE dr->code[(len++) - 1] // 32-bit words on every host
+#else
 #define PUSH_CODE ((u_long*)(&dr->code[-1]))[len++]
+#endif
     DR_ENV* dr;
     int len;
     RECT rect;
@@ -539,7 +561,11 @@ void SetDrawEnv(DR_ENV* dr_env, DRAWENV* env) {
 }
 
 void SetDrawEnv2(DR_ENV* dr_env, DRAWENV* env) {
+#if defined(__psyz) && defined(PSYZ_ARENA_TAG)
+#define PUSH_CODE dr->code[(len++) - 1] // 32-bit words on every host
+#else
 #define PUSH_CODE ((u_long*)(&dr->code[-1]))[len++]
+#endif
     DR_ENV* dr;
     int len;
     RECT rect;
