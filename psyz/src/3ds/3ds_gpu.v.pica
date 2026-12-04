@@ -7,7 +7,7 @@
 ; space and scales the texture coordinates.
 ;
 ; v0: x, y (shorts)          -> position = proj * (x, y, 0, 1)
-; v1: u, v (shorts, texels)  -> texcoord0 = (u, v) * uvscale.xy
+; v1: u, v (shorts, 1/16 texels) -> texcoord0 = (u, v) * uvscale.xy
 ; v2: r, g, b, a (bytes)     -> colour / 255
 ; texcoord1 = (x, y) / 8: the 8x8 dither texture repeats over VRAM pixels.
 

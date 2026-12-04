@@ -26,6 +26,7 @@
 #include "3ds_ctru.h"
 #include <psyz.h>
 #include <psyz/log.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include "../draw.h"
@@ -49,13 +50,19 @@
 
 // Vertex positions are 12.4 fixed point: PS1 coordinates are integers, and
 // the PS1 rasterizer samples pixel corners where the PICA200 samples pixel
-// centres. Polygons and rectangles move by 7/16 so that the centre of pixel
-// (x, y) is tested 1/16 right of and below the PS1 sample point: no edge on
+// centres. Polygons and rectangles move so that the centre of pixel (x, y)
+// is tested 2/16 right of and 1/16 below the PS1 sample point: no edge on
 // integer coordinates passes through a centre, and the left and top edges
-// are in, the right and bottom ones out, as on the PS1. Lines are sampled at
-// pixel centres by the PS1 too (see sdl3_software.c's DrawLine).
+// are in, the right and bottom ones out, as on the PS1. The top-left rule is
+// a nudge right by e and down by much less than e; equal nudges would put a
+// point on a steep right edge inside it. Lines are sampled at pixel centres
+// by the PS1 too (see sdl3_software.c's DrawLine).
 #define SUBPX 16
-#define POLY_BIAS 7
+#define POLY_BIAS_X 6
+#define POLY_BIAS_Y 7
+
+// Texture coordinates are 12.4 fixed point too, see UvShift.
+#define SUBUV 16
 
 typedef struct {
     s16 x, y;
@@ -488,8 +495,9 @@ static void ApplyState(const DrawState* s) {
             C3D_TexSetFilter(t, f, f);
             C3D_TexSetWrap(t, GPU_REPEAT, GPU_REPEAT);
             C3D_TexBind(0, t);
-            C3D_FVUnifSet(GPU_VERTEX_SHADER, loc_uvscale, 1.0f / t->width,
-                          1.0f / t->height, 0.0f, 0.0f);
+            C3D_FVUnifSet(
+                GPU_VERTEX_SHADER, loc_uvscale, 1.0f / (SUBUV * t->width),
+                1.0f / (SUBUV * t->height), 0.0f, 0.0f);
         } else {
             C3D_TexBind(0, NULL);
         }
@@ -763,17 +771,54 @@ typedef struct {
     u8 r, g, b;
 } PVert;
 
-static inline Vtx MakeVtx(const PVert* p, int bias, u8 a) {
+// poly: move by POLY_BIAS_X/Y, see SUBPX
+static inline Vtx MakeVtxUv(const PVert* p, bool poly, u8 a, int du, int dv) {
     Vtx v;
-    v.x = (s16)CLAMP(p->x * SUBPX + bias, -32768, 32767);
-    v.y = (s16)CLAMP(p->y * SUBPX + bias, -32768, 32767);
-    v.u = (s16)p->u;
-    v.v = (s16)p->v;
+    v.x = (s16)CLAMP(p->x * SUBPX + (poly ? POLY_BIAS_X : 0), -32768, 32767);
+    v.y = (s16)CLAMP(p->y * SUBPX + (poly ? POLY_BIAS_Y : 0), -32768, 32767);
+    v.u = (s16)(p->u * SUBUV + du);
+    v.v = (s16)(p->v * SUBUV + dv);
     v.r = p->r;
     v.g = p->g;
     v.b = p->b;
     v.a = a;
     return v;
+}
+
+static inline Vtx MakeVtx(const PVert* p, bool poly, u8 a) {
+    return MakeVtxUv(p, poly, a, 0, 0);
+}
+
+// The PS1 interpolates texture coordinates at the pixel's top-left corner,
+// exactly. The PICA200 samples the pixel centre, which POLY_BIAS_X/Y put
+// right of and below the corner. That is harmless while u and v grow with x
+// and y, but a mirrored primitive (u falling as x grows) would then sample
+// just under the integer texel and land one texel off. So the triangle's
+// texture plane moves back by its gradient times that offset, plus 1/16
+// texel so that the sample sits just above the exact texel. Results in
+// 1/SUBUV texels.
+static void UvShift(
+    const PVert* a, const PVert* b, const PVert* c, int* du, int* dv) {
+    const float bx = (float)(b->x - a->x), by = (float)(b->y - a->y);
+    const float cx = (float)(c->x - a->x), cy = (float)(c->y - a->y);
+    const float det = bx * cy - cx * by;
+    *du = *dv = 1;
+    if (det == 0.0f) {
+        return;
+    }
+    const float bu = (float)(b->u - a->u), cu = (float)(c->u - a->u);
+    const float bv = (float)(b->v - a->v), cv = (float)(c->v - a->v);
+    // the plane's gradients through the three vertices
+    const float gux = (bu * cy - cu * by) / det;
+    const float guy = (cu * bx - bu * cx) / det;
+    const float gvx = (bv * cy - cv * by) / det;
+    const float gvy = (cv * bx - bv * cx) / det;
+    // where the centre samples, from the corner, in 1/SUBUV texels per texel
+    // per pixel
+    const float ox = (float)(SUBPX / 2 - POLY_BIAS_X) * SUBUV / SUBPX;
+    const float oy = (float)(SUBPX / 2 - POLY_BIAS_Y) * SUBUV / SUBPX;
+    *du -= (int)lrintf(gux * ox + guy * oy);
+    *dv -= (int)lrintf(gvx * ox + gvy * oy);
 }
 
 static int BlendOf(int abr) { return BLEND_HALF + (abr & 3); }
@@ -783,8 +828,9 @@ static bool DitherOn(void) {
 }
 
 // Emits triangles (a, b, c) for n vertices of p (3 or 4) under every pass the
-// primitive needs. The vertices are clipped to s16 range by the caller.
-static void EmitPolygon(const PVert* p, int n, int bias, bool textured,
+// primitive needs. The vertices are clipped to s16 range by the caller. poly:
+// fill as a polygon (see SUBPX), else sample at pixel centres (lines).
+static void EmitPolygon(const PVert* p, int n, bool poly, bool textured,
                         bool raw, bool semi, bool dither, u16 tpage, u16 clut) {
     int x0 = p[0].x, x1 = p[0].x, y0 = p[0].y, y1 = p[0].y;
     int u0 = p[0].u, u1 = p[0].u, v0 = p[0].v, v1 = p[0].v;
@@ -861,13 +907,20 @@ static void EmitPolygon(const PVert* p, int n, int bias, bool textured,
             cur_slot = s.tex;
         }
         Vtx* out = &varena[vused];
-        out[0] = MakeVtx(&p[0], bias, alpha);
-        out[1] = MakeVtx(&p[1], bias, alpha);
-        out[2] = MakeVtx(&p[2], bias, alpha);
+        int du = 0, dv = 0;
+        if (textured) {
+            UvShift(&p[0], &p[1], &p[2], &du, &dv);
+        }
+        out[0] = MakeVtxUv(&p[0], poly, alpha, du, dv);
+        out[1] = MakeVtxUv(&p[1], poly, alpha, du, dv);
+        out[2] = MakeVtxUv(&p[2], poly, alpha, du, dv);
         if (n == 4) {
-            out[3] = MakeVtx(&p[1], bias, alpha);
-            out[4] = MakeVtx(&p[3], bias, alpha);
-            out[5] = MakeVtx(&p[2], bias, alpha);
+            if (textured) {
+                UvShift(&p[1], &p[3], &p[2], &du, &dv);
+            }
+            out[3] = MakeVtxUv(&p[1], poly, alpha, du, dv);
+            out[4] = MakeVtxUv(&p[3], poly, alpha, du, dv);
+            out[5] = MakeVtxUv(&p[2], poly, alpha, du, dv);
         }
         vused += tris * 3;
     }
@@ -938,7 +991,7 @@ static int PushPolygon(u_long* words, int max_len, int code) {
     }
     // dithering applies to shaded and to modulated textured polygons
     bool dither = DitherOn() && (textured ? !raw : gouraud);
-    EmitPolygon(v, count, POLY_BIAS, textured, raw, semi, dither,
+    EmitPolygon(v, count, true, textured, raw, semi, dither,
                 textured ? tpage : cur_tpage, clut);
     return at;
 }
@@ -971,7 +1024,7 @@ static void EmitLine(PVert a, PVert b, bool semi) {
         q[1].r = q[3].r = a.r;
         q[1].g = q[3].g = a.g;
         q[1].b = q[3].b = a.b;
-        EmitPolygon(q, 4, POLY_BIAS, false, false, semi, false, cur_tpage, 0);
+        EmitPolygon(q, 4, true, false, false, semi, false, cur_tpage, 0);
         return;
     }
     // q0 = a, q1 = b + e, q2 = a + o, q3 = b + e + o: triangles (0,1,2) and
@@ -982,7 +1035,7 @@ static void EmitLine(PVert a, PVert b, bool semi) {
     q[2].y += oy;
     q[3].x += ex + ox;
     q[3].y += ey + oy;
-    EmitPolygon(q, 4, 0, false, false, semi, DitherOn(), cur_tpage, 0);
+    EmitPolygon(q, 4, false, false, false, semi, DitherOn(), cur_tpage, 0);
 }
 
 static int PushLine(u_long* words, int max_len, int code) {
@@ -1062,7 +1115,7 @@ static int PushRect(u_long* words, int max_len, int code) {
     q[3].y += h;
     q[3].v += h;
     // sprites are not dithered (sdl3_software.c's RasterSprite)
-    EmitPolygon(q, 4, POLY_BIAS, textured, raw, semi, false, cur_tpage, clut);
+    EmitPolygon(q, 4, true, textured, raw, semi, false, cur_tpage, clut);
     return at;
 }
 
@@ -1164,12 +1217,12 @@ static void UploadRect(int x, int y, int w, int h) {
         q[i].r = q[i].g = q[i].b = 0xFF;
     }
     Vtx* out = &varena[vused];
-    out[0] = MakeVtx(&q[0], 0, 0xFF);
-    out[1] = MakeVtx(&q[1], 0, 0xFF);
-    out[2] = MakeVtx(&q[2], 0, 0xFF);
-    out[3] = MakeVtx(&q[1], 0, 0xFF);
-    out[4] = MakeVtx(&q[3], 0, 0xFF);
-    out[5] = MakeVtx(&q[2], 0, 0xFF);
+    out[0] = MakeVtx(&q[0], false, 0xFF);
+    out[1] = MakeVtx(&q[1], false, 0xFF);
+    out[2] = MakeVtx(&q[2], false, 0xFF);
+    out[3] = MakeVtx(&q[1], false, 0xFF);
+    out[4] = MakeVtx(&q[3], false, 0xFF);
+    out[5] = MakeVtx(&q[2], false, 0xFF);
     vused += 6;
     area_x0 = sx0;
     area_y0 = sy0;
@@ -1234,12 +1287,12 @@ void Draw_ClearImage(RECT* rect, u_char r, u_char g, u_char b) {
         q[i].b = (u8)(b & 0xF8);
     }
     Vtx* out = &varena[vused];
-    out[0] = MakeVtx(&q[0], 0, TC_ALPHA_OPAQUE);
-    out[1] = MakeVtx(&q[1], 0, TC_ALPHA_OPAQUE);
-    out[2] = MakeVtx(&q[2], 0, TC_ALPHA_OPAQUE);
-    out[3] = MakeVtx(&q[1], 0, TC_ALPHA_OPAQUE);
-    out[4] = MakeVtx(&q[3], 0, TC_ALPHA_OPAQUE);
-    out[5] = MakeVtx(&q[2], 0, TC_ALPHA_OPAQUE);
+    out[0] = MakeVtx(&q[0], false, TC_ALPHA_OPAQUE);
+    out[1] = MakeVtx(&q[1], false, TC_ALPHA_OPAQUE);
+    out[2] = MakeVtx(&q[2], false, TC_ALPHA_OPAQUE);
+    out[3] = MakeVtx(&q[1], false, TC_ALPHA_OPAQUE);
+    out[4] = MakeVtx(&q[3], false, TC_ALPHA_OPAQUE);
+    out[5] = MakeVtx(&q[2], false, TC_ALPHA_OPAQUE);
     vused += 6;
     area_x0 = sx0;
     area_y0 = sy0;
@@ -1496,12 +1549,12 @@ static void Present(void) {
         }
         if (vused + 6 <= vcap) {
             Vtx* out = &varena[vused];
-            out[0] = MakeVtx(&q[0], 0, 0xFF);
-            out[1] = MakeVtx(&q[1], 0, 0xFF);
-            out[2] = MakeVtx(&q[2], 0, 0xFF);
-            out[3] = MakeVtx(&q[1], 0, 0xFF);
-            out[4] = MakeVtx(&q[3], 0, 0xFF);
-            out[5] = MakeVtx(&q[2], 0, 0xFF);
+            out[0] = MakeVtx(&q[0], false, 0xFF);
+            out[1] = MakeVtx(&q[1], false, 0xFF);
+            out[2] = MakeVtx(&q[2], false, 0xFF);
+            out[3] = MakeVtx(&q[1], false, 0xFF);
+            out[4] = MakeVtx(&q[3], false, 0xFF);
+            out[5] = MakeVtx(&q[2], false, 0xFF);
             vused += 6;
         }
         FlushBatch();
