@@ -12,7 +12,7 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/module.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ios.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/web.cmake)
 
-if(NOT PSP)
+if(NOT PSP AND NOT NINTENDO_3DS)
     set(SDL_SHARED OFF CACHE BOOL "" FORCE)
     set(SDL_STATIC ON CACHE BOOL "" FORCE)
     set(SDL_TEST OFF CACHE BOOL "" FORCE)
@@ -297,6 +297,25 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
         message(FATAL_ERROR "UIKit framework not found for iOS target")
     endif()
     list(APPEND PSYZ_LIBS ${PSYZ_UIKIT_FRAMEWORK})
+elseif(NINTENDO_3DS)
+    # New Nintendo 3DS (devkitPro 3ds-dev). No SDL: the backend drives libctru,
+    # citro3d and NDSP directly; see src/3ds/README.md. The software SPU mixes
+    # on a thread of its own and NDSP plays the result.
+    list(APPEND PSYZ_SOURCES src/3ds/3ds_os.c)
+    list(APPEND PSYZ_SOURCES src/3ds/3ds_log.c)
+    list(APPEND PSYZ_SOURCES src/3ds/3ds_file.c)
+    list(APPEND PSYZ_SOURCES src/3ds/3ds_input.c)
+    list(APPEND PSYZ_SOURCES src/3ds/3ds_audio.c)
+    list(APPEND PSYZ_SOURCES src/3ds/3ds_gpu.c)
+    list(APPEND PSYZ_SOURCES src/3ds/3ds_texcache.c)
+    list(APPEND PSYZ_SOURCES src/3ds/3ds_misc.c)
+    list(APPEND PSYZ_SOURCES src/psyz/psyz_spu.c)
+    list(APPEND PSYZ_LIBS citro3d ctru m)
+    ctr_add_shader_library(psyz_3ds_shader src/3ds/3ds_gpu.v.pica
+        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/psyz_3ds_gpu.shbin)
+    dkp_add_embedded_binary_library(psyz_3ds_shader_bin psyz_3ds_shader)
+    cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR}
+        CALL psyz_3ds_default_titles)
 elseif(PSP)
     # The pspdev toolchain provides the SDK include/link paths; the GE, the
     # display, the controller and the audio channel are driven directly, so
@@ -355,6 +374,14 @@ target_include_directories(psyz PUBLIC ${PSYZ_INC})
 set_property(TARGET psyz PROPERTY PSYZ_EXPORT_TO_MODULES 1)
 if(PSP)
     target_link_libraries(psyz PUBLIC ${PSYZ_LIBS})
+elseif(NINTENDO_3DS)
+    target_link_libraries(psyz PRIVATE psyz_3ds_shader_bin)
+    target_link_libraries(psyz PUBLIC ${PSYZ_LIBS})
+    # The arena takes the start of the application heap before libctru's
+    # malloc sees it (src/3ds/3ds_os.c).
+    target_link_options(psyz INTERFACE
+        -Wl,--wrap=__system_allocateHeaps
+        -Wl,--undefined=__wrap___system_allocateHeaps)
 else()
     target_link_libraries(psyz PUBLIC SDL3::SDL3 ${PSYZ_LIBS})
 endif()

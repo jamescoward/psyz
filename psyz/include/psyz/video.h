@@ -21,7 +21,7 @@ extern "C" {
 /** Psyz_VideoSetInternalResolution: 1x in PS1 mode, display scale if native */
 #define PSYZ_INTERNAL_RES_AUTO 0
 
-#ifndef __PSP__
+#if !defined(__PSP__) && !defined(__3DS__)
 /**
  * Targets without this capability must:
  *   - Implement Psyz_VideoSetInternalResolution as no-op
