@@ -2326,6 +2326,17 @@ int ztest_main(int argc, char** argv) {
         ztest_add_tag("pcsx-redux");
     }
 #endif
+#if defined(__3DS__)
+    // A .3dsx carries its expected images in its romfs; written files go to
+    // the working directory on the SD card.
+    if (!zt_roots_set) {
+        FILE* f = fopen("romfs:/ztest.romfs", "rb");
+        if (f) {
+            fclose(f);
+            ztest_set_read_root("romfs:/");
+        }
+    }
+#endif
 #if defined(__PSP__)
     // PPSSPP -r and usbhostfs_pc both map host0:/ to the host work directory.
     if (!zt_roots_set) {

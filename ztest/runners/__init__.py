@@ -1,5 +1,6 @@
 from .android import Android
 from .native import Native, Wine
+from .n3ds import N3dsHw
 from .n64 import N64Emu
 from .nds import NdsEmu
 from .ps1 import Ps1Emu, Ps1Hw
@@ -14,5 +15,6 @@ DRIVERS = {
     "ps1-hw": Ps1Hw,
     "nds-emu": NdsEmu,
     "n64-emu": N64Emu,
+    "3ds-hw": N3dsHw,
     "android": Android,
 }
