@@ -12,6 +12,7 @@
 #include <malloc.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/iosupport.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "../psyz/os.h"
@@ -77,6 +78,7 @@ static bool is_new3ds;
 static PrintConsole stats_console;
 static int link_sock = -1;
 static ctru_u32* soc_buffer;
+static const devoptab_t* console_dev; // the bottom screen console
 
 static void Shutdown(void) {
     Psyz_3dsGpuShutdown();
@@ -136,6 +138,7 @@ __attribute__((constructor(101))) static void Startup(void) {
     consoleSetWindow(
         log_console, 0, PSYZ_3DS_STATS_ROWS, 40, 30 - PSYZ_3DS_STATS_ROWS);
     consoleSelect(log_console);
+    console_dev = devoptab_list[STD_OUT];
     irrstInit(); // C-stick and ZL/ZR on the New 3DS
     romfsInit(); // fails harmlessly without a romfs
     ConnectToLinkHost();
@@ -156,7 +159,14 @@ __attribute__((constructor(101))) static void Startup(void) {
 
 bool Psyz_3dsIsNew3ds(void) { return is_new3ds; }
 
-PrintConsole* Psyz_3dsStatsConsole(void) { return &stats_console; }
+void Psyz_3dsStatsPrint(const char* text, size_t len) {
+    if (!console_dev || !console_dev->write_r) {
+        return;
+    }
+    PrintConsole* prev = consoleSelect(&stats_console);
+    console_dev->write_r(_REENT, NULL, text, len);
+    consoleSelect(prev);
+}
 
 int Psyz_QuitRequested(void) {
     if (!quit_requested && !aptMainLoop()) {

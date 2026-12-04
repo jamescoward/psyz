@@ -28,7 +28,9 @@ double Psyz_3dsTicksToUs(u64 ticks);
 // The bottom screen's first PSYZ_3DS_STATS_ROWS text rows, for the frame
 // statistics; the log scrolls under them.
 #define PSYZ_3DS_STATS_ROWS 6
-PrintConsole* Psyz_3dsStatsConsole(void);
+// Writes to that area directly: not to stdout, which can be the 3dslink
+// host and is mirrored to the debug log.
+void Psyz_3dsStatsPrint(const char* text, size_t len);
 
 // 3ds_audio.c: SPU mix time per 512-frame buffer, buffers the DSP ran dry,
 // and the core the mixer runs on (-1 when audio is off).

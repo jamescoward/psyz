@@ -1609,21 +1609,24 @@ static void ShowStats(void) {
     int audio_core;
     Psyz_3dsAudioStats(&mix_us, &underruns, &audio_core);
 
-    PrintConsole* prev = consoleSelect(Psyz_3dsStatsConsole());
-    printf("\x1b[1;1H%5.1f fps  cpu %5.2f ms  gpu %5.2f ms\x1b[K\n", fps,
-           Ms(d.cpu_ticks) / n, (double)C3D_GetDrawingTime());
-    printf("wait: frame %5.2f sync %5.2f vbl %5.2f\x1b[K\n",
-           Ms(d.begin_wait) / n, Ms(d.sync_wait) / n, Ms(d.vblank_wait) / n);
-    printf("calls %5.0f verts %6.0f cmdbuf %3.0f%%\x1b[K\n", d.draw_calls / n,
-           d.vertices / n, (double)C3D_GetCmdBufUsage() * 100.0);
-    printf("tex hit %u miss %u inv %u dec %.2f ms\x1b[K\n",
-           (unsigned)tc.stats.hits, (unsigned)tc.stats.misses,
-           (unsigned)tc.stats.invalidations, Ms(d.decode_ticks) / n);
-    printf("readback %4.1f flush %4.1f /frame\x1b[K\n", d.readbacks / n,
-           d.forced_flushes / n);
-    printf("spu %4.0f us/buf, %u underruns, core %d\x1b[K", mix_us, underruns,
-           audio_core);
-    consoleSelect(prev);
+    char text[512];
+    int len = snprintf(
+        text, sizeof(text),
+        "\x1b[1;1H%5.1f fps  cpu %5.2f ms  gpu %5.2f ms\x1b[K\n"
+        "wait: frame %5.2f sync %5.2f vbl %5.2f\x1b[K\n"
+        "calls %5.0f verts %6.0f cmdbuf %3.0f%%\x1b[K\n"
+        "tex hit %u miss %u inv %u dec %.2f ms\x1b[K\n"
+        "readback %4.1f flush %4.1f /frame\x1b[K\n"
+        "spu %4.0f us/buf, %u underruns, core %d\x1b[K",
+        fps, Ms(d.cpu_ticks) / n, (double)C3D_GetDrawingTime(),
+        Ms(d.begin_wait) / n, Ms(d.sync_wait) / n, Ms(d.vblank_wait) / n,
+        d.draw_calls / n, d.vertices / n, (double)C3D_GetCmdBufUsage() * 100.0,
+        (unsigned)tc.stats.hits, (unsigned)tc.stats.misses,
+        (unsigned)tc.stats.invalidations, Ms(d.decode_ticks) / n,
+        d.readbacks / n, d.forced_flushes / n, mix_us, underruns, audio_core);
+    if (len > 0) {
+        Psyz_3dsStatsPrint(text, MIN((size_t)len, sizeof(text) - 1));
+    }
 
     // every 10 s in the log too: 3dslink -s sends it back to the host
     static int windows;
