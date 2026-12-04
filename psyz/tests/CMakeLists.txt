@@ -23,6 +23,13 @@ set(PSYZ_TEST_SOURCES
     frontbuffer_psyz.c
 )
 
+# the New 3DS renderer's CPU side is plain C, tested on every target; the
+# 3DS build of psyz already has it
+list(APPEND PSYZ_TEST_SOURCES test_3ds_texcache.c)
+if(NOT NINTENDO_3DS)
+    list(APPEND PSYZ_TEST_SOURCES ../src/3ds/3ds_texcache.c)
+endif()
+
 add_executable(${PROJECT_NAME} ${PSYZ_TEST_SOURCES})
 set_target_properties(${PROJECT_NAME} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_link_libraries(${PROJECT_NAME} PRIVATE ztest psyz)
