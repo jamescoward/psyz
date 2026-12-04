@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Make sure Docker is running and the two images tools/3ds needs are present.
+# Make sure Docker is running and the images tools/3ds needs are present.
 #
-#   setup.sh            start dockerd if needed, pull missing images
+#   setup.sh [dkp] [azahar]   start dockerd if needed, pull missing images
+#                             (both images if none is named; dkp is skipped
+#                             when devkitARM is installed natively, see dkp.sh)
 #   setup.sh --pull     also pull images that are already present (update them)
 #   setup.sh --stop     stop dockerd again afterwards if this script started it
 #                       (for an environment setup script, which must not leave
@@ -15,13 +17,21 @@ source "$(dirname "${BASH_SOURCE[0]}")/images.sh"
 
 force_pull=0
 stop_after=0
+want=()
 for arg in "$@"; do
     case "$arg" in
     --pull) force_pull=1 ;;
     --stop) stop_after=1 ;;
+    dkp) want+=("$T3DS_DKP_IMAGE") ;;
+    azahar) want+=("$T3DS_AZAHAR_IMAGE") ;;
     *) echo "setup.sh: unknown argument $arg" >&2; exit 2 ;;
     esac
 done
+
+if [ ${#want[@]} = 0 ]; then
+    want=("$T3DS_AZAHAR_IMAGE")
+    "$(dirname "${BASH_SOURCE[0]}")/dkp.sh" --native-check || want+=("$T3DS_DKP_IMAGE")
+fi
 
 started=0
 if ! docker info >/dev/null 2>&1; then
@@ -38,7 +48,7 @@ if ! docker info >/dev/null 2>&1; then
     docker info >/dev/null 2>&1 || { echo "setup.sh: dockerd did not start, see $log" >&2; exit 1; }
 fi
 
-for image in "$T3DS_DKP_IMAGE" "$T3DS_AZAHAR_IMAGE"; do
+for image in "${want[@]}"; do
     if [ $force_pull = 1 ] || ! docker image inspect "$image" >/dev/null 2>&1; then
         echo "setup.sh: pulling $image" >&2
         for attempt in 1 2 3 4; do

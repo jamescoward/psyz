@@ -6,7 +6,9 @@ Citra emulator. They are for agents and CI as much as for people: a run takes
 about 10 seconds, needs no GPU or screen, and leaves its log, screenshots and
 an exit status behind.
 
-Both tools come from Docker images, so the host needs only Docker:
+The emulator comes from a Docker image. devkitARM is used natively if it is
+installed (`$DEVKITPRO`, default `/opt/devkitpro`, as the psyz cloud
+environment does), and from a Docker image otherwise:
 
 | Image | What it gives | Size |
 |---|---|---|
@@ -27,16 +29,18 @@ echo $?                          # the program's code from t3ds_exit()
 ```
 
 `setup.sh` starts `dockerd` if it isn't running (that needs root) and pulls
-any missing image. Every other script calls it first.
+any missing image; the scripts call it when they need Docker. A fresh pull of
+the Azahar image took about 40 seconds in a cloud session.
 
 ## The scripts
 
 - `cc.sh -o OUT.3dsx SRC.c... [-I dir] [-D X] [-l citro3d]` compiles and
   links with the flags of devkitPro's 3DS template, plus libctru and libm.
-- `dkp.sh CMD...` runs any command in the devkitARM image, in the current
-  directory: use it for `make` in a project with shaders or a romfs. The
-  current directory and this repository are mounted at the same paths; list
-  other directories in `T3DS_MOUNTS`, one per line.
+- `dkp.sh CMD...` runs any command with devkitARM, in the current directory:
+  use it for `make` in a project with shaders or a romfs. With the Docker
+  image (forced with `T3DS_DKP_DOCKER=1`), the current directory and this
+  repository are mounted at the same paths; list other directories in
+  `T3DS_MOUNTS`, one per line.
 - `run.sh [-t SECONDS] [-o OUTDIR] [-i INPUT] [-q] [-s] APP.3dsx` runs a
   program and waits for it to finish. `-s` fails the run on unmapped memory
   accesses (see Limits). `run.sh -h` prints the full usage.

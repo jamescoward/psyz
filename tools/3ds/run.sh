@@ -60,7 +60,7 @@ app=$1
 [ -f "$app" ] || { echo "run.sh: no such file: $app" >&2; exit 2; }
 [[ $timeout_s =~ ^[0-9]+$ ]] || { echo "run.sh: -t needs whole seconds" >&2; exit 2; }
 
-"$here/setup.sh" || exit 125
+"$here/setup.sh" azahar || exit 125
 
 app_dir=$(cd "$(dirname "$app")" && pwd)
 app_name=$(basename "$app")
