@@ -40,11 +40,42 @@ typedef struct DBuf {
     DR_TWIN twin[4];
 } DBuf;
 
-static DBuf db[2];
 static DBuf* cdb;
+
+// With PSYZ_ARENA_TAG every ordering table and every primitive a tag points
+// to must come from the arena. TEST_PRIMS declares `type* name` for n
+// primitives: arena scratch memory (reset by gpu_setup) or a static buffer.
+#ifdef PSYZ_ARENA_TAG
+static DBuf* db;
+static unsigned char* scratch;
+static size_t scratch_used;
+enum { SCRATCH_SIZE = 0x40000 };
+static void* ScratchAlloc(size_t size) {
+    void* p;
+    size = (size + 7) & ~(size_t)7;
+    zassert_s32_le(SCRATCH_SIZE, (int)(scratch_used + size));
+    p = scratch + scratch_used;
+    scratch_used += size;
+    memset(p, 0, size);
+    return p;
+}
+#define TEST_PRIMS(type, name, n) type* name = ScratchAlloc(sizeof(type) * (n))
+#else
+static DBuf db[2];
+#define TEST_PRIMS(type, name, n)                                              \
+    static type name##_buf[n];                                                 \
+    type* name = name##_buf
+#endif
 
 static void gpu_setup(void) {
     RECT clearRect = {0, 0, 0x7FFF, 0x7FFF};
+#ifdef PSYZ_ARENA_TAG
+    if (!db) {
+        db = Psyz_ArenaAlloc(2 * sizeof(DBuf));
+        scratch = Psyz_ArenaAlloc(SCRATCH_SIZE);
+    }
+    scratch_used = 0;
+#endif
     Psyz_VideoSetDitheringMode(PSYZ_DITHER_OFF);
     Psyz_VideoSetInternalResolution(1);
     SetDefDrawEnv(&db[0].draw, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
@@ -137,22 +168,23 @@ static u_short FramePixel(const zimage* frame, int x, int y) {
 ZTEST(gpu, drawprim_drawing_offset) {
     DR_OFFSET offset;
     u_short xy[2] = {(u_short)-16, 8};
-    TILE first, second;
+    TEST_PRIMS(TILE, first, 1);
+    TEST_PRIMS(TILE, second, 1);
     zimage frame;
 
     SetDrawOffset(&offset, xy);
     DrawPrim(&offset);
-    setTile(&first);
-    setXY0(&first, 32, 32);
-    setWH(&first, 16, 8);
-    setRGB0(&first, 0, 255, 0);
-    addPrim(cdb->ot, &first);
+    setTile(first);
+    setXY0(first, 32, 32);
+    setWH(first, 16, 8);
+    setRGB0(first, 0, 255, 0);
+    addPrim(cdb->ot, first);
 
-    setTile(&second);
-    setXY0(&second, 64, 32);
-    setWH(&second, 16, 8);
-    setRGB0(&second, 255, 0, 0);
-    addPrim(cdb->ot, &second);
+    setTile(second);
+    setXY0(second, 64, 32);
+    setWH(second, 16, 8);
+    setRGB0(second, 255, 0, 0);
+    addPrim(cdb->ot, second);
     DrawOTag(cdb->ot);
     DrawSync(0);
     VSync(0);
@@ -170,20 +202,71 @@ ZTEST(gpu, drawprim_drawing_offset) {
     zimage_free(&frame);
 }
 
+// One OT whose chain hops between three primitive buffers allocated apart
+// from each other and from the OT, and back into the OT between them.
+ZTEST(gpu, drawotag_chain_crosses_buffers) {
+    TEST_PRIMS(TILE, a, 2);
+    TEST_PRIMS(u_char, gap0, 4096);
+    TEST_PRIMS(TILE, b, 1);
+    TEST_PRIMS(u_char, gap1, 4096);
+    TEST_PRIMS(TILE, c, 2);
+    static const short xs[] = {16, 48, 80, 112, 144};
+    zimage frame;
+    int i;
+
+    (void)gap0;
+    (void)gap1;
+    ClearOTag(cdb->ot, OTSIZE);
+    for (i = 0; i < 2; i++) {
+        setTile(&a[i]);
+        setXY0(&a[i], xs[i], 32);
+        setWH(&a[i], 16, 16);
+        setRGB0(&a[i], 255, 0, 0);
+        setTile(&c[i]);
+        setXY0(&c[i], xs[3 + i], 32);
+        setWH(&c[i], 16, 16);
+        setRGB0(&c[i], 0, 0, 255);
+    }
+    setTile(b);
+    setXY0(b, xs[2], 32);
+    setWH(b, 16, 16);
+    setRGB0(b, 0, 255, 0);
+
+    // ot[0] -> a[1] -> c[0] -> ot[1] -> a[0] -> b -> c[1] -> terminator
+    AddPrim(&cdb->ot[1], &c[1]);
+    AddPrim(&cdb->ot[1], b);
+    AddPrim(&cdb->ot[1], &a[0]);
+    AddPrim(&cdb->ot[0], &c[0]);
+    AddPrim(&cdb->ot[0], &a[1]);
+    ClearImage(&cdb->draw.clip, 0, 0, 0);
+    DrawOTag(cdb->ot);
+    DrawSync(0);
+    VSync(0);
+    PutDispEnv(&cdb->disp);
+    frame = zimage_frontbuffer();
+    zexpect_u16_eq(0x001F, FramePixel(&frame, xs[0] + 8, 40));
+    zexpect_u16_eq(0x001F, FramePixel(&frame, xs[1] + 8, 40));
+    zexpect_u16_eq(0x03E0, FramePixel(&frame, xs[2] + 8, 40));
+    zexpect_u16_eq(0x7C00, FramePixel(&frame, xs[3] + 8, 40));
+    zexpect_u16_eq(0x7C00, FramePixel(&frame, xs[4] + 8, 40));
+    zexpect_u16_eq(0, FramePixel(&frame, xs[0] - 8, 40));
+    zimage_free(&frame);
+}
+
 ZTEST(gpu, drawprim_drawing_area) {
     DR_AREA area;
     RECT clip = {32, 32, 16, 8};
     RECT rect = {24, 24, 32, 24};
-    TILE tile;
+    TEST_PRIMS(TILE, tile, 1);
     zimage frame;
 
     SetDrawArea(&area, &clip);
     DrawPrim(&area);
-    setTile(&tile);
-    setXY0(&tile, 0, 0);
-    setWH(&tile, 128, 128);
-    setRGB0(&tile, 0, 255, 0);
-    addPrim(cdb->ot, &tile);
+    setTile(tile);
+    setXY0(tile, 0, 0);
+    setWH(tile, 128, 128);
+    setRGB0(tile, 0, 255, 0);
+    addPrim(cdb->ot, tile);
     DrawOTag(cdb->ot);
     DrawSync(0);
     VSync(0);
@@ -471,7 +554,7 @@ ZTEST(gpu, draw_lines) {
 ZTEST(gpu, set_draw_area) {
     zskip_targets("ppsspp"); // subpixel vertex emulation broken
     u_short tpage, clut;
-    DR_AREA drArea;
+    TEST_PRIMS(DR_AREA, drArea, 1);
     RECT area = {4, 8, 56, 48};
     if (LoadTim(img_4bpp, &tpage, &clut)) {
         return;
@@ -486,8 +569,8 @@ ZTEST(gpu, set_draw_area) {
     cdb->ft4[0].tpage = tpage;
     cdb->ft4[0].clut = clut;
 
-    AddPrim(cdb->ot, &drArea);
-    SetDrawArea(&drArea, &area);
+    AddPrim(cdb->ot, drArea);
+    SetDrawArea(drArea, &area);
 
     setRECT(&cdb->draw.clip, 32, 24, 160, 128);
     ClearImage(&cdb->draw.clip, 60, 120, 120);
@@ -1203,7 +1286,7 @@ ZTEST(gpu, polygon_corner_sampling) {
     enum { INSIDE = 0x03E0, OUTSIDE = 0x7C1F };
     static const short shear[] = {-24, -16, -9, -1, 0, 1, 9, 16, 24};
     static u_short texture[TEX_SIZE * TEX_SIZE];
-    static POLY_FT4 poly[2 * LEN(shear)];
+    TEST_PRIMS(POLY_FT4, poly, 2 * LEN(shear));
     RECT texRect = {TEX_X, TEX_Y, TEX_SIZE, TEX_SIZE};
     u_short tpage = GetTPage(2, 0, TEX_X, TEX_Y);
 
@@ -1405,7 +1488,7 @@ ZTEST(gpu, marge_prim) {
 ZTEST(gpu, screen_copy_after_draw_env_sees_earlier_prims) {
     zskip_targets("ppsspp"); // subpixel vertex emulation broken
     u_short tpage, clut;
-    DR_ENV drEnv;
+    TEST_PRIMS(DR_ENV, drEnv, 1);
     POLY_FT4* screenCopy = &cdb->ft4[0];
     POLY_FT4* sprite = &cdb->ft4[1];
     TILE* hud = &cdb->tile[0];
@@ -1425,7 +1508,7 @@ ZTEST(gpu, screen_copy_after_draw_env_sees_earlier_prims) {
     setWH(hole, 48, 48);
     setRGB0(hole, 0, 0, 0);
 
-    SetDrawEnv(&drEnv, &cdb->draw);
+    SetDrawEnv(drEnv, &cdb->draw);
 
     SetPolyFT4(sprite);
     setXYWH(sprite, 80, 72, 64, 64);
@@ -1452,7 +1535,7 @@ ZTEST(gpu, screen_copy_after_draw_env_sees_earlier_prims) {
     AddPrim(cdb->ot, screenCopy);
     AddPrim(cdb->ot, hud);
     AddPrim(cdb->ot, sprite);
-    AddPrim(cdb->ot, &drEnv);
+    AddPrim(cdb->ot, drEnv);
     AddPrim(cdb->ot, hole);
     AddPrim(cdb->ot, background);
     Present("screen_copy_after_draw_env_sees_earlier_prims");
@@ -1552,8 +1635,8 @@ ZTEST(dither, dithering_flat_blending_on) {
 
 ZTEST(dither, dithering_lines_on) {
     zskip_targets("pcsx-redux"); // differs from real hardware
-    static LINE_F2 flat[SCREEN_HEIGHT / 2];
-    static LINE_G2 grad[SCREEN_HEIGHT / 2];
+    TEST_PRIMS(LINE_F2, flat, SCREEN_HEIGHT / 2);
+    TEST_PRIMS(LINE_G2, grad, SCREEN_HEIGHT / 2);
     int nf = 0, ng = 0;
 
     for (int y = 0; y < SCREEN_HEIGHT; y++) {
@@ -1607,7 +1690,7 @@ ZTEST(dither, dithering_sprite_off) {
         COLS = (SCREEN_WIDTH + TEX_SIZE - 1) / TEX_SIZE,
         ROWS = (SCREEN_HEIGHT + TEX_SIZE - 1) / TEX_SIZE,
     };
-    SPRT spr[COLS * ROWS];
+    TEST_PRIMS(SPRT, spr, COLS * ROWS);
     cdb->draw.tpage = MakeFlatTPage();
     PutDrawEnv(&cdb->draw);
 
@@ -1633,7 +1716,7 @@ ZTEST(dither, dithering_sprite_blending_off) {
         ROWS = (SCREEN_HEIGHT + TEX_SIZE - 1) / TEX_SIZE,
     };
     RECT bg = {0, 0, SCREEN_WIDTH, SCREEN_HEIGHT};
-    SPRT spr[COLS * ROWS];
+    TEST_PRIMS(SPRT, spr, COLS * ROWS);
     cdb->draw.tpage = MakeFlatTPageSemiTrans() | (0 << 5);
     PutDrawEnv(&cdb->draw);
 
@@ -1664,7 +1747,7 @@ ZTEST(dither, dithering_pattern_alignment) {
         GRID_ROWS = (BAND_H + SIZE - 1) / SIZE,
     };
     // static: primitive arrays this size do not fit on the PS1 stack
-    static POLY_G4 grid[GRID_COLS * GRID_ROWS];
+    TEST_PRIMS(POLY_G4, grid, GRID_COLS * GRID_ROWS);
 
     SetPolyG4(&cdb->g4[0]);
     setXYWH(&cdb->g4[0], 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
@@ -1707,11 +1790,16 @@ enum {
 
 typedef struct {
     O_TAG;
-    u_long code[1];
+    PSYZ_GPU_WORD code[1];
 } DR_GRID;
 
+#ifdef PSYZ_ARENA_TAG
+static TILE* tiles;
+static DR_GRID* grids;
+#else
 static TILE tiles[96];
 static DR_GRID grids[8];
+#endif
 static int tile_count;
 static int grid_count;
 static void* tail;
@@ -1743,8 +1831,8 @@ static void Append(void* prim) {
 static void AddGrid(int source_width) {
     DR_GRID* grid = &grids[grid_count++];
     setlen(grid, 1);
-    grid->code[0] =
-        ((u_long)GRID_OPCODE << 24) | ((u_long)source_width & 0xFFFF);
+    grid->code[0] = ((PSYZ_GPU_WORD)GRID_OPCODE << 24) |
+                    ((PSYZ_GPU_WORD)source_width & 0xFFFF);
     Append(grid);
 }
 
@@ -1800,6 +1888,10 @@ ZTEST_SETUP(horizontal_grid) {
     ClearOTag(cdb->ot, OTSIZE);
     ClearImage(&cdb->draw.clip, 0, 0, 0);
     DrawSync(0);
+#ifdef PSYZ_ARENA_TAG
+    tiles = ScratchAlloc(96 * sizeof(TILE));
+    grids = ScratchAlloc(8 * sizeof(DR_GRID));
+#endif
     tile_count = 0;
     grid_count = 0;
     tail = NULL;

@@ -24,6 +24,8 @@ if(NOT PSP)
 endif()
 
 option(GTE_USE_HW_SQRT "Use hardware-accelerated sqrt (C math library)" OFF)
+option(PSYZ_ARENA_TAG "Keep the PS1 24-bit primitive tag, relative to a 16 MiB aligned arena" OFF)
+set(PSYZ_ARENA_SIZE "0x200000" CACHE STRING "Arena size in bytes when PSYZ_ARENA_TAG is ON")
 
 set(PSYZ_SOURCES
     src/platform/psyz.c
@@ -196,6 +198,11 @@ set(PSYZ_SOURCES
     src/psyz/vlc.c
 )
 
+if(PSYZ_ARENA_TAG)
+    list(APPEND PSYZ_SOURCES src/psyz/arena.c)
+    message(STATUS "Using arena-relative 24-bit primitive tags (${PSYZ_ARENA_SIZE} bytes)")
+endif()
+
 # Choose sqrt implementation
 if(GTE_USE_HW_SQRT)
     list(APPEND PSYZ_SOURCES src/psyz/libgte_hw_sqrt.c)
@@ -335,6 +342,9 @@ endif()
 add_library(psyz STATIC ${PSYZ_SOURCES})
 target_compile_definitions(psyz PUBLIC __psyz)
 target_compile_definitions(psyz PRIVATE _FILE_OFFSET_BITS=64)
+if(PSYZ_ARENA_TAG)
+    target_compile_definitions(psyz PUBLIC PSYZ_ARENA_TAG PSYZ_ARENA_SIZE=${PSYZ_ARENA_SIZE})
+endif()
 if(EMSCRIPTEN)
     target_compile_definitions(psyz PUBLIC PLATFORM_WEB=1)
 endif()

@@ -88,7 +88,12 @@ int main() {
     /* double buffer:
      * �_�u���o�b�t�@�̂��߂Q�p�ӂ���
      */
+#ifdef PSYZ_ARENA_TAG
+    // tags hold 24-bit arena offsets: OTs and primitives live in the arena
+    DB* db = Psyz_ArenaAlloc(2 * sizeof(DB));
+#else
     DB db[2];
+#endif
 
     /* current double buffer: ���݂̃_�u���o�b�t�@�o�b�t�@�̃A�h���X */
     DB* cdb;

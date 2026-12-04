@@ -6,7 +6,12 @@
 #include <psyz/log.h>
 #include "../../../decomp/src/libgs/libgs_private.h"
 
+#ifdef PSYZ_ARENA_TAG
+// GsSortClear links these into the OT: they live in the arena
+static BLK_FILL* tile_bg_clear;
+#else
 static BLK_FILL tile_bg_clear[2];
+#endif
 static int HWD0;
 static int VWD0;
 short GsORGOFSX;
@@ -96,6 +101,11 @@ void GsInitGraph(unsigned short x, unsigned short y, unsigned short intmode,
     CLIP2.y = 0;
     CLIP2.w = (short)x;
     CLIP2.h = (short)y;
+#ifdef PSYZ_ARENA_TAG
+    if (!tile_bg_clear) {
+        tile_bg_clear = Psyz_ArenaAlloc(2 * sizeof(BLK_FILL));
+    }
+#endif
     setlen(&tile_bg_clear[0], 3);
     setcode(&tile_bg_clear[0], 0x02);
     setlen(&tile_bg_clear[1], 3);
