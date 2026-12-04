@@ -232,7 +232,7 @@ static void InitCache(void) {
     for (int i = 0; i < TC_SLOTS; i++) {
         pixels[i] = scratch_page;
     }
-    Tc_Init(&cache, pixels);
+    Tc_Init(&cache, pixels, TC_SLOTS);
     Tc_BeginFrame(&cache, 1);
 }
 

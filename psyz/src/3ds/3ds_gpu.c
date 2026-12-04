@@ -40,6 +40,10 @@
 #define TOP_H 240
 #define CMDBUF_BYTES 0x100000
 #define VERTEX_BYTES 0x100000
+// linear memory left to the game after the page slots, and the fewest slots
+// the renderer runs with
+#define LINEAR_RESERVE (4 << 20)
+#define MIN_SLOTS 8
 
 // PS1 polygon packet flags
 #define SEMITRANSP 0x02
@@ -116,6 +120,7 @@ static C3D_Tex stage_tex;  // LoadImage source, tiled RGBA5551, linear memory
 static C3D_Tex dither_tex; // 8x8, the 4x4 PS1 matrix twice
 static C3D_Tex rgb24_tex;  // 24-bit display modes, allocated on first use
 static C3D_Tex slot_tex[TC_SLOTS];
+static int n_slots;
 static u16* readback; // tiled copy of vram_tex, linear memory
 
 static u16* shadow;                  // PS1 VRAM as the CPU knows it
@@ -591,11 +596,18 @@ static bool InitPlatform(void) {
     readback = ok ? linearAlloc(VRAM_W * VRAM_H * sizeof(u16)) : NULL;
     shadow = ok ? calloc(VRAM_W * VRAM_H, sizeof(u16)) : NULL;
     ok = readback && shadow;
+    // as many page slots as linear memory allows, keeping some for the game
+    // (NDSP buffers and the like)
     uint32_t* pixels[TC_SLOTS];
-    for (int i = 0; ok && i < TC_SLOTS; i++) {
-        ok = C3D_TexInit(&slot_tex[i], TC_PAGE_SIZE, TC_PAGE_SIZE, GPU_RGBA8);
-        pixels[i] = ok ? slot_tex[i].data : NULL;
+    const size_t slot_bytes = TC_PAGE_SIZE * TC_PAGE_SIZE * sizeof(u32);
+    while (ok && n_slots < TC_SLOTS &&
+           linearSpaceFree() >= slot_bytes + LINEAR_RESERVE &&
+           C3D_TexInit(
+               &slot_tex[n_slots], TC_PAGE_SIZE, TC_PAGE_SIZE, GPU_RGBA8)) {
+        pixels[n_slots] = slot_tex[n_slots].data;
+        n_slots++;
     }
+    ok = ok && n_slots >= MIN_SLOTS;
     if (ok) {
         top_rt = C3D_RenderTargetCreate(TOP_H, TOP_W, GPU_RB_RGBA8, -1);
         ok = top_rt != NULL;
@@ -612,7 +624,7 @@ static bool InitPlatform(void) {
             GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
             GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) |
             GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
-    Tc_Init(&tc, pixels);
+    Tc_Init(&tc, pixels, n_slots);
     InitDitherTexture();
     MakeVramProjection();
 
@@ -622,7 +634,7 @@ static bool InitPlatform(void) {
     BeginFrame();
     C3D_RenderTargetClear(vram_rt, C3D_CLEAR_ALL, 0, 0);
     INFOF("citro3d renderer: %d texture slots, %u KiB linear memory free",
-          TC_SLOTS, (unsigned)(linearSpaceFree() / 1024));
+          n_slots, (unsigned)(linearSpaceFree() / 1024));
     stats_window_start = svcGetSystemTick();
     fs.vsync_tick = stats_window_start;
     return true;
@@ -643,9 +655,10 @@ void Psyz_3dsGpuShutdown(void) {
     if (rgb24_tex.data) {
         C3D_TexDelete(&rgb24_tex);
     }
-    for (int i = 0; i < TC_SLOTS; i++) {
+    for (int i = 0; i < n_slots; i++) {
         C3D_TexDelete(&slot_tex[i]);
     }
+    n_slots = 0;
     linearFree(readback);
     linearFree(varena);
     free(shadow);

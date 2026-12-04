@@ -147,7 +147,10 @@ void Tc_ForEachVBlock(
 
 // ===== cache =====
 
-#define TC_SLOTS 24
+// At most this many cached pages; Tc_Init takes how many there really are.
+// More distinct page and CLUT pairs than slots in one frame thrash the cache:
+// every miss then needs a new GPU frame.
+#define TC_SLOTS 64
 
 typedef struct {
     TcKey key;
@@ -161,6 +164,7 @@ typedef struct {
 
 typedef struct {
     TcEntry slots[TC_SLOTS];
+    int n_slots;                // slots in use, up to TC_SLOTS
     uint32_t* pixels[TC_SLOTS]; // tiled 256x256 RGBA8 surface of each slot
     uint32_t block_version[TC_VBLOCKS];
     uint32_t version; // bumped by every VRAM write
@@ -171,8 +175,9 @@ typedef struct {
     } stats;
 } TcCache;
 
-// pixels[i] must point to TC_PAGE_SIZE * TC_PAGE_SIZE texels each.
-void Tc_Init(TcCache* c, uint32_t* const pixels[TC_SLOTS]);
+// pixels[i] must point to TC_PAGE_SIZE * TC_PAGE_SIZE texels each, for the
+// first n_slots slots (1 to TC_SLOTS).
+void Tc_Init(TcCache* c, uint32_t* const pixels[TC_SLOTS], int n_slots);
 
 // Records a VRAM write: every entry that reads from the rectangle is
 // decoded again before its next use.

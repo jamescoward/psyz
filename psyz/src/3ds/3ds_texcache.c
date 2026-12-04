@@ -150,9 +150,10 @@ void Tc_ForEachVBlock(
     }
 }
 
-void Tc_Init(TcCache* c, uint32_t* const pixels[TC_SLOTS]) {
+void Tc_Init(TcCache* c, uint32_t* const pixels[TC_SLOTS], int n_slots) {
     memset(c, 0, sizeof(*c));
-    for (int i = 0; i < TC_SLOTS; i++) {
+    c->n_slots = n_slots < 1 ? 1 : n_slots > TC_SLOTS ? TC_SLOTS : n_slots;
+    for (int i = 0; i < c->n_slots; i++) {
         c->pixels[i] = pixels[i];
     }
     c->frame = 1;
@@ -208,7 +209,7 @@ static void Reset(TcCache* c, TcEntry* e, const TcKey* key) {
 
 int Tc_Lookup(TcCache* c, const TcKey* key) {
     int found = TC_NO_SLOT;
-    for (int i = 0; i < TC_SLOTS; i++) {
+    for (int i = 0; i < c->n_slots; i++) {
         if (c->slots[i].valid && SameKey(&c->slots[i].key, key)) {
             found = i;
             break;
@@ -231,7 +232,7 @@ int Tc_Lookup(TcCache* c, const TcKey* key) {
     }
     // a free slot, else the least recently used one no pending draw samples
     int pick = TC_NO_SLOT;
-    for (int i = 0; i < TC_SLOTS; i++) {
+    for (int i = 0; i < c->n_slots; i++) {
         TcEntry* e = &c->slots[i];
         if (e->last_frame == c->frame && e->last_used) {
             continue;
