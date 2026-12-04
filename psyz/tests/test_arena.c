@@ -189,6 +189,39 @@ ZTEST(arena, pointer_outside_arena_faults) {
 
     Psyz_ArenaSetFaultHandler(NULL);
 }
+
+// A target that loads its program below 16 MiB (the 3DS) declares the image:
+// a pointer into it reads as an offset, so no arena offset may fall there.
+ZTEST(arena, host_range_is_never_an_offset) {
+    size_t used = Psyz_ArenaUsed();
+    uintptr_t lo = ((uintptr_t)used + 64 + 7) & ~(uintptr_t)7;
+    uintptr_t hi = lo + 256;
+    TILE* t;
+    void* p;
+
+    Psyz_ArenaSetHostRange(lo, hi);
+    // would straddle the range: placed after it
+    p = Psyz_ArenaAlloc(128);
+    zexpect_uintptr_ge(hi, Off(p));
+
+    Psyz_ArenaSetFaultHandler(CountFault);
+    faults = 0;
+    // a "pointer" in the range is static data, not an offset
+    t = Psyz_ArenaAlloc(sizeof(TILE));
+    setTile(t);
+    setaddr(t, lo + 8);
+    zexpect_s32_eq(1, faults);
+    zexpect_s32_eq(1, isendprim(t));
+    // and an offset in it never came from the allocator
+    t->tag = (t->tag & 0xFF000000) | (u32)(lo + 8);
+    p = nextPrim(t);
+    zexpect_s32_eq(2, faults);
+    zexpect_s32_eq(1, isendprim(p));
+    Psyz_ArenaSetFaultHandler(NULL);
+
+    Psyz_ArenaSetHostRange(0, 0);
+    Psyz_ArenaRewind(used);
+}
 #endif
 
 // PS1 sizes and offsets from the PSY-Q headers, which FF8's own primitive

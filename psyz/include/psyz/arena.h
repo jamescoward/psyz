@@ -66,6 +66,18 @@ void Psyz_ArenaRewind(size_t used);
 /** Arena capacity in bytes. */
 size_t Psyz_ArenaSize(void);
 
+/**
+ * Declare [lo, hi) as host memory that also reads as a 24-bit arena offset,
+ * such as the program image of a target loaded below 16 MiB (the 3DS loads
+ * its .data and .bss at 0x00100000). setaddr cannot tell a pointer into it
+ * from an offset, so unless NDEBUG is defined the allocator never hands out
+ * offsets in that range and the checks reject values in it as pointers
+ * outside the arena. Call it right after Psyz_ArenaInit, before any
+ * allocation. An empty range (lo >= hi) clears it. Has no effect when NDEBUG
+ * is defined.
+ */
+void Psyz_ArenaSetHostRange(uintptr_t lo, uintptr_t hi);
+
 /** Non-zero if `p` points inside the arena. */
 int Psyz_ArenaContains(const void* p);
 

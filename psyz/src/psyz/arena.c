@@ -9,6 +9,45 @@
 uintptr_t psyz_arena_base = 0;
 static size_t arena_size = 0;
 static size_t arena_used = 0;
+#ifndef NDEBUG
+// host memory below 16 MiB that would read as an arena offset
+static uintptr_t host_lo, host_hi;
+#endif
+
+static int InHostRange(uintptr_t value) {
+#ifndef NDEBUG
+    return value >= host_lo && value < host_hi;
+#else
+    (void)value;
+    return 0;
+#endif
+}
+
+// First offset at or after start where size bytes miss the host range.
+static size_t SkipHostRange(size_t start, size_t size) {
+#ifndef NDEBUG
+    if (size && start < host_hi && start + size > host_lo) {
+        return ((size_t)host_hi + 7) & ~(size_t)7;
+    }
+#else
+    (void)size;
+#endif
+    return start;
+}
+
+void Psyz_ArenaSetHostRange(uintptr_t lo, uintptr_t hi) {
+#ifndef NDEBUG
+    if (lo < hi && lo < PSYZ_ARENA_END) {
+        host_lo = lo;
+        host_hi = hi < PSYZ_ARENA_END ? hi : PSYZ_ARENA_END;
+    } else {
+        host_lo = host_hi = 0; // an empty range clears it
+    }
+#else
+    (void)lo;
+    (void)hi;
+#endif
+}
 
 static void DefaultFault(const char* what, uintptr_t value) {
     fprintf(stderr, "psyz arena: %s (0x%llx), arena at 0x%llx size 0x%llx\n",
@@ -56,6 +95,8 @@ void* Psyz_ArenaAlloc(size_t size) {
         CreateArena();
     }
     start = (arena_used + 7) & ~(size_t)7;
+    // skip the offsets that a pointer into the host range also reads as
+    start = SkipHostRange(start, size);
     if (size > arena_size || start > arena_size - size) {
         fault("arena full", size);
         return NULL;
@@ -82,6 +123,10 @@ int Psyz_ArenaContains(const void* p) {
 }
 
 unsigned int Psyz_ArenaTagAddr(uintptr_t addr) {
+    if (InHostRange(addr)) {
+        fault("setaddr: pointer to static data outside the arena", addr);
+        return PSYZ_ARENA_END;
+    }
     if (addr <= PSYZ_ARENA_END) {
         // already a 24-bit value: the end marker or a getaddr() result
         if (addr == PSYZ_ARENA_END || addr < arena_size) {
@@ -110,6 +155,11 @@ void* Psyz_ArenaPtr(unsigned int addr24) {
     }
     if (addr24 >= arena_size) {
         fault("nextPrim: 24-bit offset past the arena end", addr24);
+        return end_prim;
+    }
+    if (InHostRange(addr24)) {
+        // never allocated: the tag was set from a pointer to static data
+        fault("nextPrim: offset of a pointer to static data", addr24);
         return end_prim;
     }
     return (void*)(psyz_arena_base | addr24);
