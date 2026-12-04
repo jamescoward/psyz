@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__3DS__)
 #include <malloc.h>
 #endif
 
@@ -79,6 +79,10 @@ static void CreateArena(void) {
     void* mem = NULL;
 #ifdef _WIN32
     mem = _aligned_malloc(PSYZ_ARENA_SIZE, PSYZ_ARENA_ALIGN);
+#elif defined(__3DS__)
+    // newlib has no posix_memalign; src/3ds/3ds_os.c places the arena at the
+    // start of the heap, this only runs if that failed
+    mem = memalign(PSYZ_ARENA_ALIGN, PSYZ_ARENA_SIZE);
 #else
     if (posix_memalign(&mem, PSYZ_ARENA_ALIGN, PSYZ_ARENA_SIZE)) {
         mem = NULL;
