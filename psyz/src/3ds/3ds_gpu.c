@@ -273,10 +273,11 @@ static void Readback(void) {
     EndFrame();
     u64 t0 = svcGetSystemTick();
     // waits for the queued frame, then a raw copy of the render target
+    // (RAW_COPY selects texture-copy mode; GX_TextureCopy does not set it)
     const u32 bytes = VRAM_W * VRAM_H * sizeof(u16);
     const u32 dim = GX_BUFFER_DIM((VRAM_W * 8 * sizeof(u16)) >> 4, 0);
-    C3D_SyncTextureCopy(
-        (ctru_u32*)vram_tex.data, dim, (ctru_u32*)readback, dim, bytes, 0);
+    C3D_SyncTextureCopy((ctru_u32*)vram_tex.data, dim, (ctru_u32*)readback, dim,
+                        bytes, GX_TRANSFER_RAW_COPY(1));
     GSPGPU_InvalidateDataCache(readback, bytes);
     fs.sync_wait += svcGetSystemTick() - t0;
     fs.readbacks++;
