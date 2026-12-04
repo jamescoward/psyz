@@ -95,7 +95,7 @@ many bytes in debug builds; release builds are unchanged.
   32x32 blocks, only where primitives sample, into 24 cached slots. The alpha
   channel holds the texel's class: transparent, opaque or semi-transparent
   (STP). This is the PSP backend's design (`psp_gpu.c`).
-* **Cache invalidation.** VRAM is tracked in 64x64 blocks. LoadImage,
+* **Cache invalidation.** VRAM is tracked in 16x16 blocks. LoadImage,
   ClearImage, MoveImage and every draw bump the version of the blocks they
   touch. A cached page whose page or CLUT blocks changed is decoded again. If
   a draw of the current frame still samples the old texels, the page moves to

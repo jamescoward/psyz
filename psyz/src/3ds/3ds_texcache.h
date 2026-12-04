@@ -133,13 +133,15 @@ int Tc_KeySources(const TcKey* key, TcRect out[4]);
 
 // ===== VRAM write tracking =====
 
-// VRAM is tracked in blocks of 64x64 halfwords.
-#define TC_VBLOCK 64
+// VRAM is tracked in blocks of 16x16 halfwords. PS1 layouts put CLUTs and
+// textures right next to framebuffers (a CLUT on row 480 under a buffer at
+// rows 240-479): with coarser blocks every draw would also invalidate them.
+#define TC_VBLOCK 16
 #define TC_VBLOCKS_X (TC_VRAM_W / TC_VBLOCK)
 #define TC_VBLOCKS_Y (TC_VRAM_H / TC_VBLOCK)
 #define TC_VBLOCKS (TC_VBLOCKS_X * TC_VBLOCKS_Y)
 
-// Calls fn for every 64x64 block the rectangle touches (clipped to VRAM).
+// Calls fn for every block the rectangle touches (clipped to VRAM).
 void Tc_ForEachVBlock(
     int x, int y, int w, int h, void (*fn)(int block, void* arg), void* arg);
 

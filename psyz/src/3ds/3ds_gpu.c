@@ -9,7 +9,7 @@
 // follows src/psp/psp_gpu.c, which caches CLUT-expanded pages the same way.
 //
 // The CPU keeps a shadow copy of VRAM in PS1 format. Image transfers write
-// it directly; draws only mark the 64x64 blocks they touch as dirty on the
+// it directly; draws only mark the 16x16 blocks they touch as dirty on the
 // GPU side. Reading a dirty block back (StoreImage, MoveImage, frame capture,
 // and decoding a texture page that was drawn into) submits the frame, waits
 // for the GPU and copies the render target back: every such read is a full

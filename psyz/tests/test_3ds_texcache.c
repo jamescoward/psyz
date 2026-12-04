@@ -328,14 +328,14 @@ ZTEST(tex3ds, for_each_vblock_clips) {
     // counted through Tc_NoteWrite: every touched block gets the new version
     InitCache();
     Tc_NoteWrite(&cache, -10, -10, 20, 20);    // block 0 only
-    Tc_NoteWrite(&cache, 1000, 500, 100, 100); // the last block only
+    Tc_NoteWrite(&cache, 1020, 508, 100, 100); // the last block only
     for (int i = 0; i < TC_VBLOCKS; i++) {
         count += cache.block_version[i] != 0;
     }
     zexpect_s32_eq(2, count);
     zexpect_u32_eq(1, cache.block_version[0]);
     zexpect_u32_eq(2, cache.block_version[TC_VBLOCKS - 1]);
-    Tc_NoteWrite(&cache, 63, 63, 2, 2); // four blocks
+    Tc_NoteWrite(&cache, TC_VBLOCK - 1, TC_VBLOCK - 1, 2, 2); // four blocks
     zexpect_u32_eq(3, cache.block_version[0]);
     zexpect_u32_eq(3, cache.block_version[1]);
     zexpect_u32_eq(3, cache.block_version[TC_VBLOCKS_X]);
