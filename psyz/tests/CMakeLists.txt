@@ -37,6 +37,7 @@ if(IS_PPSSPP_EMU)
     target_compile_definitions(${PROJECT_NAME} PRIVATE IS_PPSSPP_EMU=1)
 endif()
 if(NINTENDO_3DS)
+    target_sources(${PROJECT_NAME} PRIVATE test_3ds_exit.c)
     # the expected images travel in the .3dsx's romfs; ztest reads from
     # romfs:/ when it finds the marker file
     set(_romfs ${CMAKE_CURRENT_BINARY_DIR}/romfs)

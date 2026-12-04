@@ -21,6 +21,10 @@ static void ps1_init(void) {
 }
 #endif
 
+#ifdef __3DS__
+void test_3ds_exit(int rc);
+#endif
+
 int main(int argc, char** argv) {
     int rc;
 #ifdef __psx__
@@ -42,6 +46,9 @@ int main(int argc, char** argv) {
     // Leaves the GPU and interrupts quiet so the next upload does not fault.
     ResetGraph(3);
     StopCallback();
+#endif
+#ifdef __3DS__
+    test_3ds_exit(rc);
 #endif
     return rc;
 }
