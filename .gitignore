@@ -22,3 +22,7 @@ bu00/
 bu10/
 comport.txt
 psyz_*_test_*/
+
+# tools/3ds output
+tools/3ds/selftest/out/
+t3ds-out/

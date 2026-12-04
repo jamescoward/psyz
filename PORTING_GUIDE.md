@@ -175,6 +175,12 @@ If these limitations represent a significant obstacle for your project, consider
 
 All PSP-specific code and guide is available in [`psyz/src/psp`](psyz/src/psp/README.md).
 
+### Nintendo 3DS
+
+There is no 3DS backend yet. [`tools/3ds`](tools/3ds/README.md) builds 3DS code with
+devkitARM and runs it in the Azahar emulator on a virtual display, with logs, screenshots,
+input and an exit status, so changes can be tested without hardware.
+
 ### iOS / iPadOS
 
 iOS uses Metal through SDL3 GPU. Bundle configuration can be done as follows:
