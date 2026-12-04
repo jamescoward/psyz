@@ -50,7 +50,17 @@ ZTEST_3DS_ADDRESS=192.168.1.20 make -C psyz test-3ds-hw   # the test suite
 
 **Emulator.** Azahar loads a `.3dsx` directly (File > Load File). Its HLE DSP
 needs no firmware. Use the New 3DS model so that core 2 and the 804 MHz clock
-are emulated.
+are emulated. `tools/3ds/run.sh` runs a `.3dsx` in Azahar under Docker,
+without a display, and prints the program's debug log; stdout is mirrored
+there line by line, as well as on the bottom screen.
+
+```sh
+tools/3ds/run.sh -t 30 -i "wait 20; shot balls" build/3ds-balls/balls.3dsx
+make -C psyz test-3ds-emu                # the test suite, through zrunner
+```
+
+The emulator gives a `.3dsx` no arguments, so `test-3ds-emu` always runs the
+whole suite.
 
 **Audio on hardware** needs the DSP firmware at `sdmc:/3ds/dspfirm.cdc`, dumped
 with DSP1. Without it the game runs silent and logs why.
@@ -92,7 +102,8 @@ many bytes in debug builds; release builds are unchanged.
   and no fragment shader, so 4-bit and 8-bit pages are expanded through their
   CLUT on the CPU. The page, depth, CLUT and texture window form the key, and
   each page becomes a 256x256 RGBA8 texture. Pages are decoded lazily in
-  32x32 blocks, only where primitives sample, into 24 cached slots. The alpha
+  32x32 blocks, only where primitives sample, into cached slots: up to 64,
+  as many as fit while 4 MiB of linear memory stays free for the game. The alpha
   channel holds the texel's class: transparent, opaque or semi-transparent
   (STP). This is the PSP backend's design (`psp_gpu.c`).
 * **Cache invalidation.** VRAM is tracked in 16x16 blocks. LoadImage,
@@ -146,16 +157,31 @@ These are recorded as asked; each is documented where it is implemented.
    opaque drawing honour the mask exactly.
 5. **Lines** are drawn as the same parallelograms the software rasterizer
    fills, not with a line primitive.
-6. **Rasterization rules.** Vertices are moved by 7/16 pixel so that PICA
-   pixel-centre sampling gives the PS1 top-left fill rule on axis-aligned
-   edges. Slanted edges can still differ by a pixel.
+6. **Rasterization rules.** The PS1 samples pixel corners, the PICA200 pixel
+   centres. Polygons move 6/16 pixel right and 7/16 down, which gives the
+   PS1's top-left fill rule, and each triangle's texture plane moves back by
+   the same offset so that mirrored primitives sample the PS1's texels.
+   Slanted edges can still differ by a pixel: the PS1 steps them in fixed
+   point (`polygon_corner_sampling` differs in 20 pixels and is skipped).
 7. **Colour precision.**
-   * Blending runs at 8 bits per channel. Writes to RGBA5551 are assumed to
-     truncate to 5 bits, as the PS1 does; this is not verified on hardware.
-   * Texture modulation is `2 x texel x colour/255`, against the PS1's
-     `texel x colour/128`: a 0.4% error.
+   * Texels widen to 8 bits as `c << 3`, as on the PS1. Writes to RGBA5551
+     truncate to 5 bits (seen in Azahar; not yet verified on hardware).
+   * The texture combiner modulates as `2 x round(texel x colour / 255)`
+     (measured in Azahar over every texel and colour), against the PS1's
+     `texel x colour / 128`. Modulation by 128 is exact; 13% of other texel
+     and colour pairs come out one 5-bit step brighter. A CPU table over the
+     vertex colours could bring that to 3%, but would be tuned to the
+     emulator's rounding; it is not done. The tests allow one step.
+   * Blending runs at 8 bits per channel.
    * The dither texture adds `d - 0.5/255`.
-8. **Not implemented:**
+8. **Texture cache capacity.** Each page and CLUT pair a frame samples takes
+   a slot. A frame that samples more pairs than there are slots misses on
+   every lookup, and each miss needs a new GPU frame. With 24 slots,
+   gpu_balls (32 CLUTs) ran at 8 fps; with 64 it does not miss.
+9. **One draw call per texture.** Changing the sampled slot ends the batch,
+   so sprites that alternate CLUTs cost a draw call each (gpu_balls: one per
+   sprite). An atlas of several pages per texture would batch them.
+10. **Not implemented:**
    * texture page flip bits (logged once);
    * horizontal grids other than 1:1;
    * internal resolution scaling and wider native canvases
@@ -170,13 +196,19 @@ These are recorded as asked; each is documented where it is implemented.
     with the PS1 sampler for every depth with and without texture windows;
   * cache invalidation, slot moves and busy-slot handling;
   * the arena host range.
-* **Not verified:** nothing has run on a 3DS or in an emulator yet, so the
-  renderer, audio, input and the arena placement are untested at run time.
-  Specifically:
-  * render target orientation, taken from P3P3DS's measurements;
-  * the readback copy (`C3D_SyncTextureCopy` from the VRAM target);
-  * the RGBA8 to RGBA5551 conversion;
-  * `3dslink` argument passing to the tests.
+* **Tested in Azahar** (`make test-3ds-emu`): 534 tests pass, none fail and
+  61 are skipped (the features above that are not implemented, and
+  `polygon_corner_sampling`). gpu_hello, gpu_balls, gpu_shapes, gpu_transp,
+  gpu_rgb24, gs_hello, gs_cube and gte_diffuse were run and looked at: the
+  arena lands at `0x08000000`, the render target's orientation and the
+  readback are right, and 4-, 8- and 16-bit textures, the semi-transparency
+  modes, the GTE samples and 24-bit display draw as on the PS1.
+* **Not verified on hardware.** In particular:
+  * the 5-bit truncation and combiner rounding measured in Azahar;
+  * timings: Azahar's tick counter does not follow a real 804 MHz clock,
+    and its GPU time is not measured (the statistics show 0.25 ms always);
+  * `3dslink` argument passing to the tests;
+  * audio: the samples above do not start the SPU.
 
 ## A second core for rendering
 
@@ -191,9 +223,22 @@ game's thread:
 * readback untiling;
 * citro3d command building.
 
-On a game like gpu_balls (up to 4000 16x16 sprites a frame), per-primitive
-CPU work is expected to dominate, with little GPU time; the statistics will
-show whether it does. A render thread on core 2 would
+In Azahar, gpu_balls (16x16 sprites, each with one of 32 CLUTs) measures,
+per frame, CPU time including the sample's own logic:
+
+| Sprites (about) | Draw calls | CPU | Frame rate |
+| ---: | ---: | ---: | ---: |
+| 1 | 4 | 1.7 ms | 60 |
+| 400 | 368 | 9.1 ms | 60 |
+| 760 | 724 | 15.4 ms | 59 |
+| 1140 | 1108 | 21.9 ms | 30 |
+| 1840 | 1807 | 33.5 ms | 20 |
+
+That is about 18 us per sprite, with no decoding, readbacks or forced
+flushes. Most of it is per-primitive work on the game's thread: packet
+parsing, vertex building and one draw call per sprite (point 9 above).
+Azahar's timings are not the hardware's; on a 3DS the proportions should
+hold. A render thread on core 2 would
 help most at these points:
 
 1. **Consuming the ordering table.** `DrawOTag` would hand the primitive list
