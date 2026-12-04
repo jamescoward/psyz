@@ -10,9 +10,16 @@
 #define OT_LENGTH 1
 
 static GsOT ot[2];
+#ifdef PSYZ_ARENA_TAG
+// the OT and the primitives linked into it must live in the arena
+static GsOT_TAG (*ot_tag)[1 << OT_LENGTH];
+static PACKET (*packets)[64];
+static TILE* tile;
+#else
 static GsOT_TAG ot_tag[2][1 << OT_LENGTH];
 static PACKET packets[2][64];
 static TILE tile[2];
+#endif
 
 static const zimage_cmp* frame_cmp(int tol, float prec) {
     static zimage_cmp cmp;
@@ -49,6 +56,13 @@ static void draw_frame(u_char r, u_char g, u_char b) {
 }
 
 ZTEST_SETUP(gs) {
+#ifdef PSYZ_ARENA_TAG
+    if (!tile) {
+        ot_tag = Psyz_ArenaAlloc(2 * sizeof(*ot_tag));
+        packets = Psyz_ArenaAlloc(2 * sizeof(*packets));
+        tile = Psyz_ArenaAlloc(2 * sizeof(*tile));
+    }
+#endif
     Psyz_VideoSetDitheringMode(PSYZ_DITHER_OFF);
     Psyz_VideoSetInternalResolution(1);
     GsInitGraph(SCREEN_WIDTH, SCREEN_HEIGHT, GsNONINTER | GsOFSGPU, 0, 0);
