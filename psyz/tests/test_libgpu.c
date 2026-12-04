@@ -202,6 +202,57 @@ ZTEST(gpu, drawprim_drawing_offset) {
     zimage_free(&frame);
 }
 
+// One OT whose chain hops between three primitive buffers allocated apart
+// from each other and from the OT, and back into the OT between them.
+ZTEST(gpu, drawotag_chain_crosses_buffers) {
+    TEST_PRIMS(TILE, a, 2);
+    TEST_PRIMS(u_char, gap0, 4096);
+    TEST_PRIMS(TILE, b, 1);
+    TEST_PRIMS(u_char, gap1, 4096);
+    TEST_PRIMS(TILE, c, 2);
+    static const short xs[] = {16, 48, 80, 112, 144};
+    zimage frame;
+    int i;
+
+    (void)gap0;
+    (void)gap1;
+    ClearOTag(cdb->ot, OTSIZE);
+    for (i = 0; i < 2; i++) {
+        setTile(&a[i]);
+        setXY0(&a[i], xs[i], 32);
+        setWH(&a[i], 16, 16);
+        setRGB0(&a[i], 255, 0, 0);
+        setTile(&c[i]);
+        setXY0(&c[i], xs[3 + i], 32);
+        setWH(&c[i], 16, 16);
+        setRGB0(&c[i], 0, 0, 255);
+    }
+    setTile(b);
+    setXY0(b, xs[2], 32);
+    setWH(b, 16, 16);
+    setRGB0(b, 0, 255, 0);
+
+    // ot[0] -> a[1] -> c[0] -> ot[1] -> a[0] -> b -> c[1] -> terminator
+    AddPrim(&cdb->ot[1], &c[1]);
+    AddPrim(&cdb->ot[1], b);
+    AddPrim(&cdb->ot[1], &a[0]);
+    AddPrim(&cdb->ot[0], &c[0]);
+    AddPrim(&cdb->ot[0], &a[1]);
+    ClearImage(&cdb->draw.clip, 0, 0, 0);
+    DrawOTag(cdb->ot);
+    DrawSync(0);
+    VSync(0);
+    PutDispEnv(&cdb->disp);
+    frame = zimage_frontbuffer();
+    zexpect_u16_eq(0x001F, FramePixel(&frame, xs[0] + 8, 40));
+    zexpect_u16_eq(0x001F, FramePixel(&frame, xs[1] + 8, 40));
+    zexpect_u16_eq(0x03E0, FramePixel(&frame, xs[2] + 8, 40));
+    zexpect_u16_eq(0x7C00, FramePixel(&frame, xs[3] + 8, 40));
+    zexpect_u16_eq(0x7C00, FramePixel(&frame, xs[4] + 8, 40));
+    zexpect_u16_eq(0, FramePixel(&frame, xs[0] - 8, 40));
+    zimage_free(&frame);
+}
+
 ZTEST(gpu, drawprim_drawing_area) {
     DR_AREA area;
     RECT clip = {32, 32, 16, 8};
@@ -1780,8 +1831,8 @@ static void Append(void* prim) {
 static void AddGrid(int source_width) {
     DR_GRID* grid = &grids[grid_count++];
     setlen(grid, 1);
-    grid->code[0] =
-        ((PSYZ_GPU_WORD)GRID_OPCODE << 24) | ((PSYZ_GPU_WORD)source_width & 0xFFFF);
+    grid->code[0] = ((PSYZ_GPU_WORD)GRID_OPCODE << 24) |
+                    ((PSYZ_GPU_WORD)source_width & 0xFFFF);
     Append(grid);
 }
 
