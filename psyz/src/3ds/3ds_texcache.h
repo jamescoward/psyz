@@ -78,17 +78,17 @@ static inline uint16_t Tc_Rgba5551ToPs1(uint16_t c) {
 #define TC_ALPHA_OPAQUE 0x40u
 #define TC_ALPHA_STP 0xC0u
 
-// PS1 texel -> PICA RGBA8 (r in the top byte, alpha in the low byte), with
-// the 5-bit channels widened as (c << 3) | (c >> 2).
+// PS1 texel -> PICA RGBA8 (r in the top byte, alpha in the low byte). The
+// 5-bit channels widen as c << 3, as in the PS1's own pipeline: the write to
+// the RGBA5551 target truncates them back exactly, and modulation by 128
+// (2 x texel x 128/255) stays inside the same 5-bit step. Widening with
+// (c << 3) | (c >> 2) would round 29 * 8 + 7 = 239 up to 240, one step high.
 static inline uint32_t Tc_TexelRgba8(uint16_t c) {
     uint32_t r = c & 0x1Fu, g = (c >> 5) & 0x1Fu, b = (c >> 10) & 0x1Fu;
     uint32_t a = !c              ? TC_ALPHA_TRANSPARENT
                  : (c & 0x8000u) ? TC_ALPHA_STP
                                  : TC_ALPHA_OPAQUE;
-    r = (r << 3) | (r >> 2);
-    g = (g << 3) | (g >> 2);
-    b = (b << 3) | (b >> 2);
-    return (r << 24) | (g << 16) | (b << 8) | a;
+    return (r << 27) | (g << 19) | (b << 11) | a;
 }
 
 // ===== texture pages =====

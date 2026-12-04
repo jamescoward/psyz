@@ -120,10 +120,10 @@ ZTEST(tex3ds, rgba5551_is_lossless) {
 ZTEST(tex3ds, texel_alpha_classes) {
     zexpect_u32_eq(0x00000000, Tc_TexelRgba8(0x0000));
     zexpect_u32_eq(TC_ALPHA_STP, Tc_TexelRgba8(0x8000)); // STP black is drawn
-    zexpect_u32_eq(0xFFFFFF00 | TC_ALPHA_OPAQUE, Tc_TexelRgba8(0x7FFF));
-    zexpect_u32_eq(0xFF000000 | TC_ALPHA_STP, Tc_TexelRgba8(0x801F));
-    // 5-bit 16 widens to 0x84
-    zexpect_u32_eq(0x00008400 | TC_ALPHA_OPAQUE, Tc_TexelRgba8(16 << 10));
+    zexpect_u32_eq(0xF8F8F800 | TC_ALPHA_OPAQUE, Tc_TexelRgba8(0x7FFF));
+    zexpect_u32_eq(0xF8000000 | TC_ALPHA_STP, Tc_TexelRgba8(0x801F));
+    // 5-bit 16 widens to 0x80, as on the PS1
+    zexpect_u32_eq(0x00008000 | TC_ALPHA_OPAQUE, Tc_TexelRgba8(16 << 10));
 }
 
 // ===== decoding =====
