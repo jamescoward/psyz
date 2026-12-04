@@ -10,6 +10,7 @@
 #include <psyz.h>
 #include <psyz/log.h>
 #include <malloc.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/iosupport.h>
@@ -80,7 +81,11 @@ static int link_sock = -1;
 static ctru_u32* soc_buffer;
 static const devoptab_t* console_dev; // the bottom screen console
 
+static void FlushStdoutLine(void);
+
 static void Shutdown(void) {
+    fflush(stdout);
+    FlushStdoutLine();
     Psyz_3dsGpuShutdown();
     Psyz_3dsAudioShutdown();
     if (link_sock >= 0) {
@@ -124,6 +129,44 @@ static void ConnectToLinkHost(void) {
     }
 }
 
+// stdout also goes to the debug log (Azahar's log, gdb), one
+// svcOutputDebugString per line, so that a program's printf output can be read
+// without a 3dslink host. The bottom screen console still shows it.
+static const devoptab_t* stdout_console;
+static devoptab_t stdout_tee;
+static char stdout_line[256];
+static size_t stdout_len;
+
+static void FlushStdoutLine(void) {
+    if (stdout_len) {
+        svcOutputDebugString(stdout_line, (ctru_s32)stdout_len);
+        stdout_len = 0;
+    }
+}
+
+static ssize_t TeeWrite(
+    struct _reent* r, void* fd, const char* ptr, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        if (ptr[i] == '\n') {
+            FlushStdoutLine();
+        } else if (ptr[i] != '\r') {
+            if (stdout_len == sizeof(stdout_line)) {
+                FlushStdoutLine();
+            }
+            stdout_line[stdout_len++] = ptr[i];
+        }
+    }
+    return stdout_console->write_r ? stdout_console->write_r(r, fd, ptr, len)
+                                   : (ssize_t)len;
+}
+
+static void TeeStdout(void) {
+    stdout_console = devoptab_list[STD_OUT];
+    stdout_tee = *stdout_console;
+    stdout_tee.write_r = TeeWrite;
+    devoptab_list[STD_OUT] = &stdout_tee;
+}
+
 // Runs before main and before any other constructor: the PS1 program has
 // no idea it runs on a 3DS, so the platform sets itself up here.
 __attribute__((constructor(101))) static void Startup(void) {
@@ -142,6 +185,9 @@ __attribute__((constructor(101))) static void Startup(void) {
     irrstInit(); // C-stick and ZL/ZR on the New 3DS
     romfsInit(); // fails harmlessly without a romfs
     ConnectToLinkHost();
+    if (link_sock < 0) {
+        TeeStdout();
+    }
     SetDataDir();
     atexit(Shutdown);
 #ifdef PSYZ_ARENA_TAG
