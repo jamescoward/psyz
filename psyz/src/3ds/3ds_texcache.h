@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: MPL-2.0
+// CPU side of the New 3DS renderer, free of libctru so it builds and is
+// tested on the host (tests/test_3ds_texcache.c):
+// * PICA200 texture layout: 8x8 Morton tiles, rows stored bottom-up;
+// * PS1 <-> PICA texel formats;
+// * PS1 texture pages decoded through their CLUT into PICA RGBA8 textures;
+// * a cache of decoded pages, invalidated by VRAM writes.
+//
+// The PICA200 has no paletted textures and no programmable fragment stage,
+// so 4-bit and 8-bit pages are expanded on the CPU, as the PSP backend does
+// for its texture page and CLUT caches (src/psp/psp_gpu.c).
+//
+// The tiling and row order follow P3P3DS (platform/3ds/gpu_renderer.cpp,
+// tiled_index and tiled_row, https://github.com/endercodezz/P3P3DS, MIT,
+// Copyright (c) 2026 endercodezz and contributors; see LICENSE.P3P3DS), which
+// measured them on hardware and in Azahar.
+#ifndef PSYZ_3DS_TEXCACHE_H
+#define PSYZ_3DS_TEXCACHE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define TC_VRAM_W 1024
+#define TC_VRAM_H 512
+
+// ===== PICA texture layout =====
+
+// Index of texel (x, row) in a tiled surface w texels wide, where row is the
+// memory row. Tiles are 8x8, Morton ordered inside, row-major between them.
+static inline uint32_t Tc_TiledIndex(uint32_t x, uint32_t row, uint32_t w) {
+    uint32_t m = (x & 1u) | ((row & 1u) << 1) | ((x & 2u) << 1) |
+                 ((row & 2u) << 2) | ((x & 4u) << 2) | ((row & 4u) << 3);
+    return ((row >> 3) * (w >> 3) + (x >> 3)) * 64u + m;
+}
+
+// Memory row holding image row y of a surface h rows tall: image row 0 (the
+// PS1 top row) is the last memory row. Render targets use the same order when
+// the projection maps PS1 y = 0 to NDC y = -1, so textures, render targets
+// and CPU uploads agree.
+static inline uint32_t Tc_ImageRow(uint32_t y, uint32_t h) {
+    return h - 1u - y;
+}
+
+// Index of image texel (x, y), y = 0 at the top, in a tiled w x h surface.
+static inline uint32_t Tc_ImageIndex(
+    uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    return Tc_TiledIndex(x, Tc_ImageRow(y, h), w);
+}
+
+// Row-major image (y = 0 at the top) <-> tiled surface. w and h are
+// multiples of 8.
+void Tc_Swizzle16(uint16_t* dst, const uint16_t* src, int w, int h);
+void Tc_Unswizzle16(uint16_t* dst, const uint16_t* src, int w, int h);
+void Tc_Swizzle32(uint32_t* dst, const uint32_t* src, int w, int h);
+
+// ===== texel formats =====
+
+// PS1 15-bit colour + mask bit (r 0-4, g 5-9, b 10-14, mask 15) <-> PICA
+// RGBA5551 (r 11-15, g 6-10, b 1-5, a 0). Lossless both ways: the mask bit
+// is the alpha bit, so the render target keeps the PS1 mask.
+static inline uint16_t Tc_Ps1ToRgba5551(uint16_t c) {
+    return (uint16_t)(((c & 0x1Fu) << 11) | (((c >> 5) & 0x1Fu) << 6) |
+                      (((c >> 10) & 0x1Fu) << 1) | (c >> 15));
+}
+static inline uint16_t Tc_Rgba5551ToPs1(uint16_t c) {
+    return (uint16_t)(((c >> 11) & 0x1Fu) | (((c >> 6) & 0x1Fu) << 5) |
+                      (((c >> 1) & 0x1Fu) << 10) | ((c & 1u) << 15));
+}
+
+// Texel alpha classes. A PS1 texel is transparent (0x0000), opaque, or
+// semi-transparent (STP bit set: blended by semi-transparent primitives).
+// The alpha test separates them, and the alpha written to the RGBA5551 render
+// target becomes the mask bit: 0x40 writes 0, 0xC0 writes 1. Adding 0x80 in
+// the texture combiner forces the mask bit (SetMask) and keeps the classes
+// apart: 0x80 transparent, 0xC0 opaque, 0xFF semi-transparent.
+#define TC_ALPHA_TRANSPARENT 0x00u
+#define TC_ALPHA_OPAQUE 0x40u
+#define TC_ALPHA_STP 0xC0u
+
+// PS1 texel -> PICA RGBA8 (r in the top byte, alpha in the low byte). The
+// 5-bit channels widen as c << 3, as in the PS1's own pipeline: the write to
+// the RGBA5551 target truncates them back exactly, and modulation by 128
+// (2 x texel x 128/255) stays inside the same 5-bit step. Widening with
+// (c << 3) | (c >> 2) would round 29 * 8 + 7 = 239 up to 240, one step high.
+static inline uint32_t Tc_TexelRgba8(uint16_t c) {
+    uint32_t r = c & 0x1Fu, g = (c >> 5) & 0x1Fu, b = (c >> 10) & 0x1Fu;
+    uint32_t a = !c              ? TC_ALPHA_TRANSPARENT
+                 : (c & 0x8000u) ? TC_ALPHA_STP
+                                 : TC_ALPHA_OPAQUE;
+    return (r << 27) | (g << 19) | (b << 11) | a;
+}
+
+// ===== texture pages =====
+
+// What a textured primitive samples: a page, its colour depth, the CLUT and
+// the texture window. Two keys that compare equal decode to the same texels.
+typedef struct {
+    uint8_t page; // tpage bits 0-4: x = (page & 15) * 64, y = (page >> 4) * 256
+    uint8_t depth; // 0: 4-bit, 1: 8-bit, 2 and 3: 16-bit
+    uint16_t clut; // 0 for 16-bit pages
+    uint32_t twin; // texture window: mask x, mask y, offset x, offset y (5 bits
+                   // each)
+} TcKey;
+
+// tpage: the PS1 tpage word (bits 0-4 page, 7-8 depth); clut: the PS1 clut
+// word; twin: the GP0(E2h) texture window bits (0-19).
+TcKey Tc_MakeKey(uint16_t tpage, uint16_t clut, uint32_t twin);
+
+// A decoded page is TC_PAGE_SIZE texels square, sampled with u, v in 0-255
+// (and repeating). It is decoded in blocks of TC_BLOCK texels on demand.
+#define TC_PAGE_SIZE 256
+#define TC_BLOCK 32
+#define TC_BLOCKS_PER_ROW (TC_PAGE_SIZE / TC_BLOCK)
+
+// The PS1 texel the GPU samples at (u, v), from VRAM (1024x512 halfwords,
+// row-major), as the software rasterizer's SampleTexture.
+uint16_t Tc_SampleVram(const uint16_t* vram, const TcKey* key, int u, int v);
+
+// Decodes block (bx, by) of the page into dst, a tiled 256x256 RGBA8
+// surface. Returns the classes found: bit 0 opaque texels, bit 1 STP texels.
+#define TC_HAS_OPAQUE 1u
+#define TC_HAS_STP 2u
+unsigned Tc_DecodeBlock(
+    const uint16_t* vram, const TcKey* key, int bx, int by, uint32_t* dst);
+
+// VRAM rectangles a key reads: the page and the CLUT, split where they wrap
+// around x = 1024. Returns the number of rectangles (at most 4).
+typedef struct {
+    int x, y, w, h;
+} TcRect;
+int Tc_KeySources(const TcKey* key, TcRect out[4]);
+
+// ===== VRAM write tracking =====
+
+// VRAM is tracked in blocks of 16x16 halfwords. PS1 layouts put CLUTs and
+// textures right next to framebuffers (a CLUT on row 480 under a buffer at
+// rows 240-479): with coarser blocks every draw would also invalidate them.
+#define TC_VBLOCK 16
+#define TC_VBLOCKS_X (TC_VRAM_W / TC_VBLOCK)
+#define TC_VBLOCKS_Y (TC_VRAM_H / TC_VBLOCK)
+#define TC_VBLOCKS (TC_VBLOCKS_X * TC_VBLOCKS_Y)
+
+// Calls fn for every block the rectangle touches (clipped to VRAM).
+void Tc_ForEachVBlock(
+    int x, int y, int w, int h, void (*fn)(int block, void* arg), void* arg);
+
+// ===== cache =====
+
+// At most this many cached pages; Tc_Init takes how many there really are.
+// More distinct page and CLUT pairs than slots in one frame thrash the cache:
+// every miss then needs a new GPU frame.
+#define TC_SLOTS 64
+
+typedef struct {
+    TcKey key;
+    bool valid;
+    uint32_t version;    // VRAM version the decoded blocks match
+    uint64_t decoded;    // bit by * 8 + bx: block decoded
+    unsigned classes;    // TC_HAS_* over the decoded blocks
+    uint32_t last_frame; // frame of the last draw that sampled it
+    uint32_t last_used;  // LRU clock
+} TcEntry;
+
+typedef struct {
+    TcEntry slots[TC_SLOTS];
+    int n_slots;                // slots in use, up to TC_SLOTS
+    uint32_t* pixels[TC_SLOTS]; // tiled 256x256 RGBA8 surface of each slot
+    uint32_t block_version[TC_VBLOCKS];
+    uint32_t version; // bumped by every VRAM write
+    uint32_t clock;
+    uint32_t frame; // GPU frame being built: its draws are not executed yet
+    struct {
+        uint32_t hits, misses, blocks_decoded, invalidations, evictions;
+    } stats;
+} TcCache;
+
+// pixels[i] must point to TC_PAGE_SIZE * TC_PAGE_SIZE texels each, for the
+// first n_slots slots (1 to TC_SLOTS).
+void Tc_Init(TcCache* c, uint32_t* const pixels[TC_SLOTS], int n_slots);
+
+// Records a VRAM write: every entry that reads from the rectangle is
+// decoded again before its next use.
+void Tc_NoteWrite(TcCache* c, int x, int y, int w, int h);
+
+// A new GPU frame starts: the GPU has finished every draw of earlier frames,
+// so their textures may be overwritten.
+void Tc_BeginFrame(TcCache* c, uint32_t frame);
+
+// Result of Tc_Lookup.
+#define TC_NO_SLOT (-1)
+
+// Returns the slot holding key, or a slot to decode it into (its decoded
+// mask cleared), or TC_NO_SLOT when every slot is sampled by draws of the
+// current frame: the caller must submit the frame and wait for the GPU, then
+// call Tc_BeginFrame and retry. A slot whose decoded texels are stale is
+// never rewritten while the current frame may still sample them: the key
+// moves to another slot.
+int Tc_Lookup(TcCache* c, const TcKey* key);
+
+// Decodes the blocks of slot that cover texels [u0, u1] x [v0, v1] (inclusive,
+// 0-255) and are not decoded yet, then marks the slot as sampled by the
+// current frame. Returns the number of blocks decoded; the caller flushes the
+// data cache over the slot when it is not zero.
+int Tc_Prepare(
+    TcCache* c, int slot, const uint16_t* vram, int u0, int v0, int u1, int v1);
+
+#endif

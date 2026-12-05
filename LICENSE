@@ -5,6 +5,8 @@ MIT License
     ztest/
 
 MPL 2.0
+    psyz/src/3ds/ (parts derived from P3P3DS also carry its MIT notice,
+                   psyz/src/3ds/LICENSE.P3P3DS)
     psyz/src/platform/
     psyz/src/psyz/
 

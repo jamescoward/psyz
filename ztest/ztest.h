@@ -16,6 +16,8 @@ extern "C" {
 #define ZTEST_TARGET "ps1"
 #elif defined(__NDS__)
 #define ZTEST_TARGET "nds"
+#elif defined(__3DS__)
+#define ZTEST_TARGET "3ds"
 #elif defined(N64) || defined(__N64__)
 #define ZTEST_TARGET "n64"
 #elif defined(__ANDROID__)

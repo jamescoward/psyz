@@ -1,0 +1,43 @@
+; SPDX-License-Identifier: MPL-2.0
+; PSY-Z New 3DS vertex shader (PICA200, picasso).
+;
+; Every vertex is already in render target pixels: PS1 VRAM coordinates with
+; the drawing offset applied when drawing into VRAM, top screen pixels when
+; presenting. The CPU does the GTE's work, so the shader only maps to clip
+; space and scales the texture coordinates.
+;
+; v0: x, y (shorts)          -> position = proj * (x, y, 0, 1)
+; v1: u, v (shorts, 1/16 texels) -> texcoord0 = (u, v) * uvscale.xy
+; v2: r, g, b, a (bytes)     -> colour / 255
+; texcoord1 = (x, y) / 8: the 8x8 dither texture repeats over VRAM pixels.
+
+.fvec proj[4]
+.fvec uvscale
+
+.constf consts(0.00392156862745, 0.125, 0.0, 1.0)
+.alias  inv255 consts.xxxx
+.alias  eighth consts.yyyy
+
+.out outpos position
+.out outtc0 texcoord0
+.out outtc1 texcoord1
+.out outclr color
+
+.alias inpos v0
+.alias intc  v1
+.alias inclr v2
+
+.proc main
+	mov r0.xy, inpos.xy
+	mov r0.zw, consts.zw
+
+	dp4 outpos.x, proj[0], r0
+	dp4 outpos.y, proj[1], r0
+	dp4 outpos.z, proj[2], r0
+	dp4 outpos.w, proj[3], r0
+
+	mul outtc0, uvscale, intc
+	mul outtc1, eighth, r0
+	mul outclr, inv255, inclr
+	end
+.end

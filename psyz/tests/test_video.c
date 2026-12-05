@@ -45,7 +45,7 @@ static void ResetVideo(void) {
 }
 
 ZTEST_SETUP(video) {
-    zskip_targets("psp;ps1"); // they can't simulate a display size
+    zskip_targets("psp;ps1;3ds"); // they can't simulate a display size
     ResetVideo();
     SetFramebuffer(320, 240, 0, 0);
 }
@@ -384,6 +384,9 @@ ZTEST_SETUP(native) {
     RECT vram = {0, 0, 1024, 512};
     int i;
     zskip_targets("ps1");
+    // the New 3DS draws at the PS1 resolution only: no native canvas, no
+    // internal resolution and no simulated display
+    zskip_targets("3ds");
 #ifdef PSYZ_ARENA_TAG
     if (!db) {
         db = Psyz_ArenaAlloc(2 * sizeof(Db));

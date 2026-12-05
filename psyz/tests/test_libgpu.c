@@ -104,6 +104,14 @@ static const zimage_cmp* frame_cmp(int tol, float prec) {
         tol = 2;
     }
 #endif
+#ifdef __3DS__
+    // The PICA200 modulates as 2 x round(texel x colour / 255) and blends at
+    // 8 bits, against the PS1's texel x colour / 128: one 5-bit step off for
+    // some texel and colour pairs (see src/3ds/README.md)
+    if (tol < 1) {
+        tol = 1;
+    }
+#endif
 #ifdef __psx__
     // real hardware is the reference, its frames must be identical
     tol = 0;
@@ -735,7 +743,7 @@ ZTEST(gpu, move_image_internal_res) {
     u_short pattern[16 * 16];
     u_short readback[16 * 16];
     RECT rectStore = {704, 320, 16, 16};
-    zskip_targets("psp;ps1");
+    zskip_targets("psp;ps1;3ds");
     zassert_s32_eq(
         -1, Psyz_VideoSetInternalResolution(PSYZ_INTERNAL_RES_MAX + 1));
     zassert_s32_eq(0, Psyz_VideoSetInternalResolution(2));
@@ -1282,6 +1290,9 @@ static void SetShearedTile(
 
 ZTEST(gpu, polygon_corner_sampling) {
     zskip_targets("ppsspp"); // subpixel vertex emulation broken
+    // the PICA200 fills exact coverage; the PS1 steps its slanted edges in
+    // fixed point and can land a span one pixel over (src/3ds/README.md)
+    zskip_targets("3ds");
     enum { TEX_X = 640, TEX_Y = 256, TEX_SIZE = 48 };
     enum { INSIDE = 0x03E0, OUTSIDE = 0x7C1F };
     static const short shear[] = {-24, -16, -9, -1, 0, 1, 9, 16, 24};
@@ -1878,7 +1889,7 @@ static void DrawBands(void) {
 }
 
 ZTEST_SETUP(horizontal_grid) {
-    zskip_targets("psp;ps1");
+    zskip_targets("psp;ps1;3ds");
     gpu_setup();
     SetDefDrawEnv(&cdb->draw, 0, 0, DISP_W, DISP_H);
     SetDefDispEnv(&cdb->disp, 0, 0, DISP_W, DISP_H);

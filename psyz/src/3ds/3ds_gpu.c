@@ -1,0 +1,1825 @@
+// SPDX-License-Identifier: MPL-2.0
+// New 3DS renderer: the PS1 GPU (draw.h) on the PICA200 through citro3d.
+//
+// The whole PS1 VRAM is one 1024x512 RGBA5551 render target in VRAM, drawn
+// at 1x: the PS1 colour bits and the mask bit map onto it one to one
+// (3ds_texcache.h). Textured primitives sample decoded copies of their
+// texture pages, made on the CPU (3ds_texcache.c), because the PICA200 has
+// neither paletted textures nor a programmable fragment stage. The design
+// follows src/psp/psp_gpu.c, which caches CLUT-expanded pages the same way.
+//
+// The CPU keeps a shadow copy of VRAM in PS1 format. Image transfers write
+// it directly; draws only mark the 16x16 blocks they touch as dirty on the
+// GPU side. Reading a dirty block back (StoreImage, MoveImage, frame capture,
+// and decoding a texture page that was drawn into) submits the frame, waits
+// for the GPU and copies the render target back: every such read is a full
+// GPU sync, counted in the statistics.
+//
+// At VSync the PS1 display area is scaled onto the top screen.
+//
+// From P3P3DS (platform/3ds/gpu_renderer.cpp,
+// https://github.com/endercodezz/P3P3DS, MIT, Copyright (c) 2026 endercodezz
+// and contributors; see LICENSE.P3P3DS): the orientation of render targets (PS1
+// y grows with NDC y, scissor in PS1 coordinates), the top screen target and
+// its transfer flags, the per-frame vertex arena flushed by hand with
+// GX_CMDLIST_FLUSH, and the texture cache's tiling (3ds_texcache.h).
+#include "3ds_ctru.h"
+#include <psyz.h>
+#include <psyz/log.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../draw.h"
+#include "../internal.h"
+#include "../video_layout.h"
+#include "3ds_platform.h"
+#include "3ds_texcache.h"
+#include "psyz_3ds_gpu_shbin.h"
+
+#define TOP_W 400
+#define TOP_H 240
+#define CMDBUF_BYTES 0x100000
+#define VERTEX_BYTES 0x100000
+// linear memory left to the game after the page slots, and the fewest slots
+// the renderer runs with
+#define LINEAR_RESERVE (4 << 20)
+#define MIN_SLOTS 8
+
+// PS1 polygon packet flags
+#define SEMITRANSP 0x02
+#define TEXTURED 0x04
+#define EXTRA_VERTEX 0x08
+#define GOURAUD 0x10
+#define TRIANGLE 0x20
+
+// Vertex positions are 12.4 fixed point: PS1 coordinates are integers, and
+// the PS1 rasterizer samples pixel corners where the PICA200 samples pixel
+// centres. Polygons and rectangles move so that the centre of pixel (x, y)
+// is tested 2/16 right of and 1/16 below the PS1 sample point: no edge on
+// integer coordinates passes through a centre, and the left and top edges
+// are in, the right and bottom ones out, as on the PS1. The top-left rule is
+// a nudge right by e and down by much less than e; equal nudges would put a
+// point on a steep right edge inside it. Lines are sampled at pixel centres
+// by the PS1 too (see sdl3_software.c's DrawLine).
+#define SUBPX 16
+#define POLY_BIAS_X 6
+#define POLY_BIAS_Y 7
+
+// Texture coordinates are 12.4 fixed point too, see UvShift.
+#define SUBUV 16
+
+typedef struct {
+    s16 x, y;
+    s16 u, v;
+    u8 r, g, b, a;
+} Vtx;
+
+// what a batch of triangles needs from the fixed-function pipeline
+enum {
+    TEX_NONE = -1,
+    TEX_STAGE = -2, // the LoadImage staging texture
+    TEX_VRAM = -3,  // the VRAM render target (presenting)
+    TEX_RGB24 = -4, // the 24-bit display texture (presenting)
+};
+enum {
+    BLEND_NONE = 0,
+    BLEND_HALF = 1,    // PS1 mode 0: (dst + src) / 2
+    BLEND_ADD = 2,     // mode 1: dst + src
+    BLEND_SUB = 3,     // mode 2: dst - src
+    BLEND_QUARTER = 4, // mode 3: dst + src / 4
+};
+enum {
+    PASS_ALL = 0,    // no alpha test
+    PASS_OPAQUE = 1, // texels that are not transparent
+    PASS_NOSTP = 2,  // only opaque texels without the STP bit
+    PASS_STP = 3,    // only texels with the STP bit
+};
+typedef struct {
+    s8 tex;
+    u8 blend;
+    u8 pass;
+    bool raw;      // texture colour as is, no modulation
+    bool dither;   // add the PS1 dither matrix
+    bool set_mask; // force the mask bit
+    bool check_mask;
+    bool linear; // bilinear filtering (presenting)
+} DrawState;
+
+static bool is_init;
+static shaderProgram_s program;
+static DVLB_s* shader_dvlb;
+static int loc_proj, loc_uvscale;
+static C3D_Mtx proj_vram, proj_top;
+static C3D_AttrInfo attr_info;
+static C3D_BufInfo buf_info;
+
+static C3D_Tex vram_tex; // the PS1 VRAM, render target, in VRAM
+static C3D_RenderTarget* vram_rt;
+static C3D_RenderTarget* top_rt;
+static C3D_Tex stage_tex;  // LoadImage source, tiled RGBA5551, linear memory
+static C3D_Tex dither_tex; // 8x8, the 4x4 PS1 matrix twice
+static C3D_Tex rgb24_tex;  // 24-bit display modes, allocated on first use
+static C3D_Tex slot_tex[TC_SLOTS];
+static int n_slots;
+static u16* readback; // tiled copy of vram_tex, linear memory
+
+static u16* shadow;                  // PS1 VRAM as the CPU knows it
+static bool gpu_dirty[TC_VBLOCKS];   // shadow block is behind the GPU
+static u32 staged_frame[TC_VBLOCKS]; // frame whose draws read stage_tex there
+static TcCache tc;
+
+static Vtx* varena;
+static int vused, batch_first;
+static int vcap;
+
+static bool frame_open;
+static u32 frame_id = 1;
+static DrawState cur_state;
+static bool state_valid;
+static int cur_slot = TC_NO_SLOT;
+
+// ===== PS1 GPU state =====
+
+static u16 cur_tpage;
+static bool env_dither;
+static u32 twin; // GP0(E2h) bits 0-19, zero for no window
+static int area_x0, area_y0, area_x1 = VRAM_W - 1, area_y1 = VRAM_H - 1;
+static int off_x, off_y;
+static bool mask_set, mask_check;
+static int scissor_key[4] = {-1, -1, -1, -1};
+
+static bool display_enabled = true;
+static int disp_x, disp_y;
+static int game_w = 320, game_h = 240;
+static bool display_rgb24;
+static int disp_range_w;
+
+static PsyzVsyncMode vsync_mode = PSYZ_VSYNC_AUTO;
+static PsyzDitherMode dither_mode = PSYZ_DITHER_AUTO;
+static PsyzAspectMode aspect_mode = PSYZ_ASPECT_DISPLAY;
+static PsyzAnchor video_anchor = PSYZ_ANCHOR_CENTER;
+
+// ===== instrumentation =====
+
+typedef struct {
+    u64 frames;
+    u64 vsync_tick;   // end of the last VSync
+    u64 cpu_ticks;    // between VSync calls, minus the waits below
+    u64 begin_wait;   // C3D_FrameBegin waiting for the previous frame
+    u64 sync_wait;    // readbacks and forced flushes waiting for the GPU
+    u64 vblank_wait;  // VSync waiting for the vertical blank
+    u64 decode_ticks; // texture page decoding
+    u32 readbacks, forced_flushes, draw_calls, vertices;
+    float gpu_ms; // C3D_GetDrawingTime of the last frame
+} FrameStats;
+
+static FrameStats fs, fs_shown;
+static u64 last_frame_ticks, last_draw_ticks;
+static u64 stats_window_start;
+static u32 stats_window_frames;
+
+#ifdef PSYZ_3DS_NO_STATS
+#define STATS_ENABLED 0
+#else
+#define STATS_ENABLED 1
+#endif
+
+// ===== frame and batch management =====
+
+static void ApplyScissor(void);
+static void ApplyState(const DrawState* s);
+
+static void FlushBatch(void) {
+    int n = vused - batch_first;
+    if (n > 0) {
+        C3D_DrawArrays(GPU_TRIANGLES, batch_first, n);
+        fs.draw_calls++;
+        fs.vertices += (u32)n;
+    }
+    batch_first = vused;
+}
+
+static void BindPipeline(void) {
+    C3D_BindProgram(&program);
+    C3D_SetAttrInfo(&attr_info);
+    C3D_SetBufInfo(&buf_info);
+    C3D_CullFace(GPU_CULL_NONE);
+    C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+    C3D_EarlyDepthTest(false, GPU_EARLYDEPTH_GREATER, 0);
+    C3D_StencilTest(false, GPU_ALWAYS, 0, 0, 0);
+    C3D_TexBind(1, &dither_tex);
+}
+
+static void BeginFrame(void) {
+    if (frame_open) {
+        return;
+    }
+    u64 t0 = svcGetSystemTick();
+    C3D_FrameBegin(0); // waits for the GPU to finish the previous frame
+    fs.begin_wait += svcGetSystemTick() - t0;
+    frame_open = true;
+    frame_id++;
+    Tc_BeginFrame(&tc, frame_id);
+    vused = batch_first = 0;
+    C3D_FrameDrawOn(vram_rt); // also resets the viewport and the scissor
+    BindPipeline();
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, loc_proj, &proj_vram);
+    state_valid = false;
+    cur_slot = TC_NO_SLOT;
+    scissor_key[0] = -1;
+}
+
+static void EndFrame(void) {
+    if (!frame_open) {
+        return;
+    }
+    FlushBatch();
+    // C3D_FrameEnd(0) flushes the data cache over the whole linear heap;
+    // only the vertices of this frame need it, the textures were flushed
+    // when written
+    if (vused) {
+        GSPGPU_FlushDataCache(varena, (u32)vused * sizeof(Vtx));
+    }
+    C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    frame_open = false;
+}
+
+// Submits the frame. The next BeginFrame waits for the GPU to finish it,
+// after which its vertices, staging texels and texture slots are free.
+static void SyncGpu(void) { EndFrame(); }
+
+// Room for n more vertices in this frame, else submit it and start another.
+static void Reserve(int n) {
+    BeginFrame();
+    if (vused + n <= vcap && C3D_GetCmdBufUsage() < 0.9f) {
+        return;
+    }
+    fs.forced_flushes++;
+    SyncGpu();
+    BeginFrame();
+}
+
+// ===== VRAM shadow =====
+
+static void UntileBlock(int block) {
+    int bx = (block % TC_VBLOCKS_X) * TC_VBLOCK;
+    int by = (block / TC_VBLOCKS_X) * TC_VBLOCK;
+    for (int y = by; y < by + TC_VBLOCK; y++) {
+        u16* dst = &shadow[y * VRAM_W + bx];
+        for (int x = bx; x < bx + TC_VBLOCK; x++) {
+            *dst++ = Tc_Rgba5551ToPs1(
+                readback[Tc_ImageIndex((u32)x, (u32)y, VRAM_W, VRAM_H)]);
+        }
+    }
+}
+
+// Brings every dirty block of the shadow up to date with the GPU.
+static void Readback(void) {
+    bool any = false;
+    for (int i = 0; i < TC_VBLOCKS && !any; i++) {
+        any = gpu_dirty[i];
+    }
+    if (!any) {
+        return;
+    }
+    EndFrame();
+    u64 t0 = svcGetSystemTick();
+    // waits for the queued frame, then a raw copy of the render target
+    // (RAW_COPY selects texture-copy mode; GX_TextureCopy does not set it)
+    const u32 bytes = VRAM_W * VRAM_H * sizeof(u16);
+    const u32 dim = GX_BUFFER_DIM((VRAM_W * 8 * sizeof(u16)) >> 4, 0);
+    C3D_SyncTextureCopy((ctru_u32*)vram_tex.data, dim, (ctru_u32*)readback, dim,
+                        bytes, GX_TRANSFER_RAW_COPY(1));
+    GSPGPU_InvalidateDataCache(readback, bytes);
+    fs.sync_wait += svcGetSystemTick() - t0;
+    fs.readbacks++;
+    for (int i = 0; i < TC_VBLOCKS; i++) {
+        if (gpu_dirty[i]) {
+            UntileBlock(i);
+            gpu_dirty[i] = false;
+        }
+    }
+}
+
+typedef struct {
+    bool any;
+} DirtyArg;
+
+static void CheckDirty(int block, void* arg) {
+    if (gpu_dirty[block]) {
+        ((DirtyArg*)arg)->any = true;
+    }
+}
+
+static bool RectDirty(int x, int y, int w, int h) {
+    DirtyArg a = {false};
+    Tc_ForEachVBlock(x, y, w, h, CheckDirty, &a);
+    return a.any;
+}
+
+static void MarkGpuBlock(int block, void* arg) {
+    (void)arg;
+    gpu_dirty[block] = true;
+}
+
+// A draw is about to change [x0, x1] x [y0, y1] (inclusive) on the GPU.
+static void NoteGpuWrite(int x0, int y0, int x1, int y1) {
+    x0 = MAX(x0, area_x0);
+    y0 = MAX(y0, area_y0);
+    x1 = MIN(x1, area_x1);
+    y1 = MIN(y1, area_y1);
+    x0 = MAX(x0, 0);
+    y0 = MAX(y0, 0);
+    x1 = MIN(x1, VRAM_W - 1);
+    y1 = MIN(y1, VRAM_H - 1);
+    if (x1 < x0 || y1 < y0) {
+        return;
+    }
+    // a block that is already dirty had its version bumped when it became
+    // dirty, and nothing decoded it since: no need to bump it again
+    bool fresh = false;
+    for (int by = y0 / TC_VBLOCK; by <= y1 / TC_VBLOCK && !fresh; by++) {
+        for (int bx = x0 / TC_VBLOCK; bx <= x1 / TC_VBLOCK; bx++) {
+            if (!gpu_dirty[by * TC_VBLOCKS_X + bx]) {
+                fresh = true;
+                break;
+            }
+        }
+    }
+    if (fresh) {
+        Tc_NoteWrite(&tc, x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+        Tc_ForEachVBlock(x0, y0, x1 - x0 + 1, y1 - y0 + 1, MarkGpuBlock, NULL);
+    }
+}
+
+// ===== pipeline state =====
+
+static void ApplyScissor(void) {
+    int x0 = CLAMP(area_x0, 0, VRAM_W), y0 = CLAMP(area_y0, 0, VRAM_H);
+    int x1 = CLAMP(area_x1 + 1, 0, VRAM_W), y1 = CLAMP(area_y1 + 1, 0, VRAM_H);
+    if (scissor_key[0] == x0 && scissor_key[1] == y0 && scissor_key[2] == x1 &&
+        scissor_key[3] == y1) {
+        return;
+    }
+    FlushBatch();
+    scissor_key[0] = x0;
+    scissor_key[1] = y0;
+    scissor_key[2] = x1;
+    scissor_key[3] = y1;
+    if (x1 <= x0 || y1 <= y0) {
+        // nothing can be drawn: an empty scissor box
+        C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 0, 0, 0);
+    } else {
+        C3D_SetScissor(GPU_SCISSOR_NORMAL, (u32)x0, (u32)y0, (u32)x1, (u32)y1);
+    }
+}
+
+static C3D_Tex* TexOf(int tex) {
+    switch (tex) {
+    case TEX_NONE:
+        return NULL;
+    case TEX_STAGE:
+        return &stage_tex;
+    case TEX_VRAM:
+        return &vram_tex;
+    case TEX_RGB24:
+        return &rgb24_tex;
+    default:
+        return &slot_tex[tex];
+    }
+}
+
+static void ApplyBlend(const DrawState* s) {
+    // the mask check keeps pixels whose destination alpha (mask bit) is set
+    const GPU_BLENDFACTOR src =
+        s->check_mask ? GPU_ONE_MINUS_DST_ALPHA : GPU_ONE;
+    const GPU_BLENDFACTOR keep_a = s->check_mask ? GPU_DST_ALPHA : GPU_ZERO;
+    switch (s->blend) {
+    case BLEND_NONE:
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, src, keep_a, src, keep_a);
+        break;
+    case BLEND_HALF:
+        // Not exact with the mask check: the colour factors cannot depend on
+        // both 0.5 and the destination alpha, so masked pixels still blend.
+        // Their mask bit is kept.
+        C3D_BlendingColor(0x80808080);
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_CONSTANT_COLOR,
+                       GPU_CONSTANT_COLOR, src, keep_a);
+        break;
+    case BLEND_ADD:
+    case BLEND_QUARTER: // the source was scaled by 1/4 in the combiner
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, src, GPU_ONE, src, keep_a);
+        break;
+    case BLEND_SUB:
+        C3D_AlphaBlend(GPU_BLEND_REVERSE_SUBTRACT, GPU_BLEND_ADD, src, GPU_ONE,
+                       src, keep_a);
+        break;
+    }
+}
+
+// Alpha classes of decoded texels: see 3ds_texcache.h. The combiner adds 0x80
+// when the mask bit is forced.
+static void ApplyAlphaTest(const DrawState* s) {
+    const int force = s->set_mask ? 0x80 : 0;
+    switch (s->pass) {
+    case PASS_ALL:
+        C3D_AlphaTest(false, GPU_ALWAYS, 0);
+        break;
+    case PASS_OPAQUE:
+        C3D_AlphaTest(true, GPU_GREATER, force);
+        break;
+    case PASS_NOSTP:
+        C3D_AlphaTest(true, GPU_EQUAL, TC_ALPHA_OPAQUE + force);
+        break;
+    case PASS_STP:
+        C3D_AlphaTest(true, GPU_EQUAL, s->set_mask ? 0xFF : TC_ALPHA_STP);
+        break;
+    }
+}
+
+static void ApplyTexEnv(const DrawState* s) {
+    int stage = 0;
+    C3D_TexEnv* env = C3D_GetTexEnv(stage++);
+    C3D_TexEnvInit(env);
+    if (s->tex == TEX_NONE) {
+        C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, 0, 0);
+        C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+    } else if (s->raw) {
+        C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
+        C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+    } else {
+        // PS1: texel * colour / 128, so 0x80 is 1.0
+        C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_PRIMARY_COLOR, 0);
+        C3D_TexEnvFunc(env, C3D_RGB, GPU_MODULATE);
+        C3D_TexEnvScale(env, C3D_RGB, GPU_TEVSCALE_2);
+        C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE0, 0, 0);
+        C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
+    }
+    if (s->dither) {
+        // dither_tex holds 128 + d: ADD_SIGNED adds d - 0.5/255
+        env = C3D_GetTexEnv(stage++);
+        C3D_TexEnvInit(env);
+        C3D_TexEnvSrc(env, C3D_RGB, GPU_PREVIOUS, GPU_TEXTURE1, 0);
+        C3D_TexEnvFunc(env, C3D_RGB, GPU_ADD_SIGNED);
+        C3D_TexEnvSrc(env, C3D_Alpha, GPU_PREVIOUS, 0, 0);
+        C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
+    }
+    if (s->blend == BLEND_QUARTER) {
+        env = C3D_GetTexEnv(stage++);
+        C3D_TexEnvInit(env);
+        C3D_TexEnvSrc(env, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT, 0);
+        C3D_TexEnvFunc(env, C3D_RGB, GPU_MODULATE);
+        C3D_TexEnvSrc(env, C3D_Alpha, GPU_PREVIOUS, 0, 0);
+        C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
+        C3D_TexEnvColor(env, 0xFF404040);
+    }
+    if (s->set_mask) {
+        env = C3D_GetTexEnv(stage++);
+        C3D_TexEnvInit(env);
+        C3D_TexEnvSrc(env, C3D_RGB, GPU_PREVIOUS, 0, 0);
+        C3D_TexEnvFunc(env, C3D_RGB, GPU_REPLACE);
+        C3D_TexEnvSrc(env, C3D_Alpha, GPU_PREVIOUS, GPU_CONSTANT, 0);
+        C3D_TexEnvFunc(env, C3D_Alpha, GPU_ADD);
+        C3D_TexEnvColor(env, 0x80000000);
+    }
+    while (stage < 6) {
+        C3D_TexEnvInit(C3D_GetTexEnv(stage++)); // pass the previous through
+    }
+}
+
+static void ApplyState(const DrawState* s) {
+    if (state_valid && !memcmp(s, &cur_state, sizeof(*s))) {
+        return;
+    }
+    FlushBatch();
+    const DrawState* old = state_valid ? &cur_state : NULL;
+    if (!old || old->tex != s->tex || old->linear != s->linear) {
+        C3D_Tex* t = TexOf(s->tex);
+        if (t) {
+            GPU_TEXTURE_FILTER_PARAM f = s->linear ? GPU_LINEAR : GPU_NEAREST;
+            C3D_TexSetFilter(t, f, f);
+            C3D_TexSetWrap(t, GPU_REPEAT, GPU_REPEAT);
+            C3D_TexBind(0, t);
+            C3D_FVUnifSet(
+                GPU_VERTEX_SHADER, loc_uvscale, 1.0f / (SUBUV * t->width),
+                1.0f / (SUBUV * t->height), 0.0f, 0.0f);
+        } else {
+            C3D_TexBind(0, NULL);
+        }
+    }
+    if (!old || old->raw != s->raw || old->dither != s->dither ||
+        old->set_mask != s->set_mask || old->blend != s->blend ||
+        (old->tex == TEX_NONE) != (s->tex == TEX_NONE)) {
+        ApplyTexEnv(s);
+    }
+    if (!old || old->blend != s->blend || old->check_mask != s->check_mask) {
+        ApplyBlend(s);
+    }
+    if (!old || old->pass != s->pass || old->set_mask != s->set_mask) {
+        ApplyAlphaTest(s);
+    }
+    cur_state = *s;
+    state_valid = true;
+}
+
+// ===== initialisation =====
+
+static void MakeVramProjection(void) {
+    // 12.4 fixed point VRAM coordinates -> clip space; PS1 y = 0 at NDC -1
+    Mtx_Zeros(&proj_vram);
+    proj_vram.r[0].x = 2.0f / (VRAM_W * SUBPX);
+    proj_vram.r[0].w = -1.0f;
+    proj_vram.r[1].y = 2.0f / (VRAM_H * SUBPX);
+    proj_vram.r[1].w = -1.0f;
+    proj_vram.r[3].w = 1.0f;
+    // the top screen target is 240x400 and rotated: x and y in screen
+    // pixels, y = 0 at the top
+    C3D_Mtx ortho, scale;
+    Mtx_OrthoTilt(&ortho, 0.0f, TOP_W, TOP_H, 0.0f, 0.0f, 1.0f, true);
+    Mtx_Identity(&scale);
+    scale.r[0].x = 1.0f / SUBPX;
+    scale.r[1].y = 1.0f / SUBPX;
+    Mtx_Multiply(&proj_top, &ortho, &scale);
+}
+
+static void InitDitherTexture(void) {
+    static const int dither[4][4] = {
+        {-4, 0, -3, 1}, {2, -2, 3, -1}, {-3, 1, -4, 0}, {3, -1, 2, -2}};
+    uint32_t img[8 * 8];
+    for (int y = 0; y < 8; y++) {
+        for (int x = 0; x < 8; x++) {
+            u32 d = (u32)(128 + dither[y & 3][x & 3]);
+            img[y * 8 + x] = (d << 24) | (d << 16) | (d << 8) | 0xFF;
+        }
+    }
+    C3D_TexInit(&dither_tex, 8, 8, GPU_RGBA8);
+    Tc_Swizzle32(dither_tex.data, img, 8, 8);
+    C3D_TexFlush(&dither_tex);
+    C3D_TexSetFilter(&dither_tex, GPU_NEAREST, GPU_NEAREST);
+    C3D_TexSetWrap(&dither_tex, GPU_REPEAT, GPU_REPEAT);
+}
+
+static bool InitPlatform(void) {
+    if (is_init) {
+        return true;
+    }
+    if (!C3D_Init(CMDBUF_BYTES)) {
+        ERRORF("C3D_Init failed");
+        return false;
+    }
+    shader_dvlb = DVLB_ParseFile(
+        (ctru_u32*)psyz_3ds_gpu_shbin, (u32)psyz_3ds_gpu_shbin_size);
+    shaderProgramInit(&program);
+    shaderProgramSetVsh(&program, &shader_dvlb->DVLE[0]);
+    loc_proj = shaderInstanceGetUniformLocation(program.vertexShader, "proj");
+    loc_uvscale =
+        shaderInstanceGetUniformLocation(program.vertexShader, "uvscale");
+
+    AttrInfo_Init(&attr_info);
+    AttrInfo_AddLoader(&attr_info, 0, GPU_SHORT, 2);
+    AttrInfo_AddLoader(&attr_info, 1, GPU_SHORT, 2);
+    AttrInfo_AddLoader(&attr_info, 2, GPU_UNSIGNED_BYTE, 4);
+
+    varena = linearAlloc(VERTEX_BYTES);
+    vcap = VERTEX_BYTES / (int)sizeof(Vtx);
+    BufInfo_Init(&buf_info);
+    BufInfo_Add(&buf_info, varena, sizeof(Vtx), 3, 0x210);
+
+    bool ok = varena != NULL;
+    ok = ok && C3D_TexInitVRAM(&vram_tex, VRAM_W, VRAM_H, GPU_RGBA5551);
+    if (ok) {
+        vram_rt =
+            C3D_RenderTargetCreateFromTex(&vram_tex, GPU_TEXFACE_2D, 0, -1);
+        ok = vram_rt != NULL;
+    }
+    ok = ok && C3D_TexInit(&stage_tex, VRAM_W, VRAM_H, GPU_RGBA5551);
+    readback = ok ? linearAlloc(VRAM_W * VRAM_H * sizeof(u16)) : NULL;
+    shadow = ok ? calloc(VRAM_W * VRAM_H, sizeof(u16)) : NULL;
+    ok = readback && shadow;
+    // as many page slots as linear memory allows, keeping some for the game
+    // (NDSP buffers and the like)
+    uint32_t* pixels[TC_SLOTS];
+    const size_t slot_bytes = TC_PAGE_SIZE * TC_PAGE_SIZE * sizeof(u32);
+    while (ok && n_slots < TC_SLOTS &&
+           linearSpaceFree() >= slot_bytes + LINEAR_RESERVE &&
+           C3D_TexInit(
+               &slot_tex[n_slots], TC_PAGE_SIZE, TC_PAGE_SIZE, GPU_RGBA8)) {
+        pixels[n_slots] = slot_tex[n_slots].data;
+        n_slots++;
+    }
+    ok = ok && n_slots >= MIN_SLOTS;
+    if (ok) {
+        top_rt = C3D_RenderTargetCreate(TOP_H, TOP_W, GPU_RB_RGBA8, -1);
+        ok = top_rt != NULL;
+    }
+    if (!ok) {
+        ERRORF("not enough memory for the renderer");
+        return false;
+    }
+    // P3P3DS's transfer flags: RGBA8 target to the RGB8 top screen
+    C3D_RenderTargetSetOutput(
+        top_rt, GFX_TOP, GFX_LEFT,
+        GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) |
+            GX_TRANSFER_RAW_COPY(0) |
+            GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
+            GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) |
+            GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
+    Tc_Init(&tc, pixels, n_slots);
+    InitDitherTexture();
+    MakeVramProjection();
+
+    is_init = true;
+    // VRAM keeps whatever the previous program left there: black, like
+    // the shadow
+    BeginFrame();
+    C3D_RenderTargetClear(vram_rt, C3D_CLEAR_ALL, 0, 0);
+    INFOF("citro3d renderer: %d texture slots, %u KiB linear memory free",
+          n_slots, (unsigned)(linearSpaceFree() / 1024));
+    stats_window_start = svcGetSystemTick();
+    fs.vsync_tick = stats_window_start;
+    return true;
+}
+
+void Psyz_3dsGpuShutdown(void) {
+    if (!is_init) {
+        return;
+    }
+    EndFrame();
+    C3D_FrameBegin(0); // wait for the GPU
+    C3D_FrameEnd(0);
+    C3D_RenderTargetDelete(top_rt);
+    C3D_RenderTargetDelete(vram_rt);
+    C3D_TexDelete(&vram_tex);
+    C3D_TexDelete(&stage_tex);
+    C3D_TexDelete(&dither_tex);
+    if (rgb24_tex.data) {
+        C3D_TexDelete(&rgb24_tex);
+    }
+    for (int i = 0; i < n_slots; i++) {
+        C3D_TexDelete(&slot_tex[i]);
+    }
+    n_slots = 0;
+    linearFree(readback);
+    linearFree(varena);
+    free(shadow);
+    shaderProgramFree(&program);
+    DVLB_Free(shader_dvlb);
+    C3D_Fini();
+    is_init = false;
+}
+
+// ===== texture pages =====
+
+static u64 BlockMask(int u0, int v0, int u1, int v1) {
+    u64 mask = 0;
+    for (int by = v0 / TC_BLOCK; by <= v1 / TC_BLOCK; by++) {
+        for (int bx = u0 / TC_BLOCK; bx <= u1 / TC_BLOCK; bx++) {
+            mask |= (u64)1 << (by * TC_BLOCKS_PER_ROW + bx);
+        }
+    }
+    return mask;
+}
+
+static bool KeyDirty(const TcKey* key) {
+    TcRect r[4];
+    int n = Tc_KeySources(key, r);
+    for (int i = 0; i < n; i++) {
+        if (RectDirty(r[i].x, r[i].y, r[i].w, r[i].h)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Recent lookups: while no VRAM write happened (the cache version did not
+// move) in the same frame, a key maps to the same slot without walking the
+// cache. gpu_balls draws 4000 sprites over 32 CLUTs.
+#define MEMO_SIZE 64
+static struct {
+    TcKey key;
+    int slot;
+    u32 version, frame;
+} memo[MEMO_SIZE];
+
+static unsigned MemoIndex(const TcKey* k) {
+    unsigned h = k->page * 31u + k->depth * 7u + k->clut * 131u + k->twin;
+    return (h ^ (h >> 7)) & (MEMO_SIZE - 1);
+}
+
+static bool SameKey(const TcKey* a, const TcKey* b) {
+    return a->page == b->page && a->depth == b->depth && a->clut == b->clut &&
+           a->twin == b->twin;
+}
+
+// Slot holding the page decoded over texels [u0, u1] x [v0, v1], or
+// TC_NO_SLOT. Opens a frame.
+static int PrepareTexture(const TcKey* key, int u0, int v0, int u1, int v1) {
+    BeginFrame();
+    const u64 need = BlockMask(u0, v0, u1, v1);
+    const unsigned mi = MemoIndex(key);
+    if (memo[mi].version == tc.version && memo[mi].frame == frame_id &&
+        SameKey(&memo[mi].key, key)) {
+        TcEntry* e = &tc.slots[memo[mi].slot];
+        if (e->valid && !(~e->decoded & need)) {
+            e->last_used = ++tc.clock; // already marked for this frame
+            tc.stats.hits++;
+            return memo[mi].slot;
+        }
+    }
+    int slot = Tc_Lookup(&tc, key);
+    if (slot == TC_NO_SLOT) {
+        // every slot is sampled by this frame
+        fs.forced_flushes++;
+        SyncGpu();
+        BeginFrame();
+        slot = Tc_Lookup(&tc, key);
+        if (slot == TC_NO_SLOT) {
+            return TC_NO_SLOT;
+        }
+    }
+    if (~tc.slots[slot].decoded & need) {
+        if (KeyDirty(key)) {
+            // the page or its CLUT was drawn into: read the GPU's pixels
+            Readback();
+            BeginFrame();
+            // the readback started a frame: the slot is no longer busy, and
+            // the lookup stays valid
+        }
+        u64 t0 = svcGetSystemTick();
+        if (Tc_Prepare(&tc, slot, shadow, u0, v0, u1, v1)) {
+            // rows v0..v1 are the memory rows 255-v1..255-v0, contiguous in
+            // whole 8-row strips of the tiled surface
+            int strip0 = (TC_PAGE_SIZE - 1 - v1) / 8;
+            int strip1 = (TC_PAGE_SIZE - 1 - v0) / 8;
+            const u32 strip = TC_PAGE_SIZE * 8 * sizeof(u32);
+            GSPGPU_FlushDataCache((u8*)tc.pixels[slot] + strip0 * strip,
+                                  (u32)(strip1 - strip0 + 1) * strip);
+            if (slot == cur_slot) {
+                // the bound texture changed: rebind it, which clears the
+                // GPU's texture cache
+                state_valid = false;
+            }
+        }
+        fs.decode_ticks += svcGetSystemTick() - t0;
+    } else {
+        Tc_Prepare(&tc, slot, shadow, u0, v0, u1, v1); // marks it used
+    }
+    memo[mi].key = *key;
+    memo[mi].slot = slot;
+    memo[mi].version = tc.version;
+    memo[mi].frame = frame_id;
+    return slot;
+}
+
+// ===== primitive output =====
+
+static inline int Sign11(int value) {
+    value &= 0x7ff;
+    return (value ^ 0x400) - 0x400;
+}
+
+typedef struct {
+    int x, y; // VRAM pixels
+    int u, v;
+    u8 r, g, b;
+} PVert;
+
+// poly: move by POLY_BIAS_X/Y, see SUBPX
+static inline Vtx MakeVtxUv(const PVert* p, bool poly, u8 a, int du, int dv) {
+    Vtx v;
+    v.x = (s16)CLAMP(p->x * SUBPX + (poly ? POLY_BIAS_X : 0), -32768, 32767);
+    v.y = (s16)CLAMP(p->y * SUBPX + (poly ? POLY_BIAS_Y : 0), -32768, 32767);
+    v.u = (s16)(p->u * SUBUV + du);
+    v.v = (s16)(p->v * SUBUV + dv);
+    v.r = p->r;
+    v.g = p->g;
+    v.b = p->b;
+    v.a = a;
+    return v;
+}
+
+static inline Vtx MakeVtx(const PVert* p, bool poly, u8 a) {
+    return MakeVtxUv(p, poly, a, 0, 0);
+}
+
+// The PS1 interpolates texture coordinates at the pixel's top-left corner,
+// exactly. The PICA200 samples the pixel centre, which POLY_BIAS_X/Y put
+// right of and below the corner. That is harmless while u and v grow with x
+// and y, but a mirrored primitive (u falling as x grows) would then sample
+// just under the integer texel and land one texel off. So the triangle's
+// texture plane moves back by its gradient times that offset, plus 1/16
+// texel so that the sample sits just above the exact texel. Results in
+// 1/SUBUV texels.
+static void UvShift(
+    const PVert* a, const PVert* b, const PVert* c, int* du, int* dv) {
+    const float bx = (float)(b->x - a->x), by = (float)(b->y - a->y);
+    const float cx = (float)(c->x - a->x), cy = (float)(c->y - a->y);
+    const float det = bx * cy - cx * by;
+    *du = *dv = 1;
+    if (det == 0.0f) {
+        return;
+    }
+    const float bu = (float)(b->u - a->u), cu = (float)(c->u - a->u);
+    const float bv = (float)(b->v - a->v), cv = (float)(c->v - a->v);
+    // the plane's gradients through the three vertices
+    const float gux = (bu * cy - cu * by) / det;
+    const float guy = (cu * bx - bu * cx) / det;
+    const float gvx = (bv * cy - cv * by) / det;
+    const float gvy = (cv * bx - bv * cx) / det;
+    // where the centre samples, from the corner, in 1/SUBUV texels per texel
+    // per pixel
+    const float ox = (float)(SUBPX / 2 - POLY_BIAS_X) * SUBUV / SUBPX;
+    const float oy = (float)(SUBPX / 2 - POLY_BIAS_Y) * SUBUV / SUBPX;
+    *du -= (int)lrintf(gux * ox + guy * oy);
+    *dv -= (int)lrintf(gvx * ox + gvy * oy);
+}
+
+static int BlendOf(int abr) { return BLEND_HALF + (abr & 3); }
+
+static bool DitherOn(void) {
+    return env_dither && dither_mode != PSYZ_DITHER_OFF;
+}
+
+// Emits triangles (a, b, c) for n vertices of p (3 or 4) under every pass the
+// primitive needs. The vertices are clipped to s16 range by the caller. poly:
+// fill as a polygon (see SUBPX), else sample at pixel centres (lines).
+static void EmitPolygon(const PVert* p, int n, bool poly, bool textured,
+                        bool raw, bool semi, bool dither, u16 tpage, u16 clut) {
+    int x0 = p[0].x, x1 = p[0].x, y0 = p[0].y, y1 = p[0].y;
+    int u0 = p[0].u, u1 = p[0].u, v0 = p[0].v, v1 = p[0].v;
+    for (int i = 1; i < n; i++) {
+        x0 = MIN(x0, p[i].x);
+        x1 = MAX(x1, p[i].x);
+        y0 = MIN(y0, p[i].y);
+        y1 = MAX(y1, p[i].y);
+        u0 = MIN(u0, p[i].u);
+        u1 = MAX(u1, p[i].u);
+        v0 = MIN(v0, p[i].v);
+        v1 = MAX(v1, p[i].v);
+    }
+    DrawState s = {0};
+    s.tex = TEX_NONE;
+    s.blend = semi ? (u8)BlendOf(tpage >> 5) : BLEND_NONE;
+    s.pass = PASS_ALL;
+    s.raw = raw;
+    s.dither = dither;
+    s.set_mask = mask_set;
+    s.check_mask = mask_check;
+    // a semi-transparent textured primitive draws its texels without the
+    // STP bit opaque and blends the others: one pass for each class present
+    DrawState passes[2];
+    int n_passes = 1;
+    passes[0] = s;
+    const int tris = n == 4 ? 2 : 1;
+    // Room first: a flush after PrepareTexture would start a frame in which
+    // the slot is not marked as sampled, and could be given away. Flushes
+    // inside PrepareTexture leave a new frame with plenty of room.
+    Reserve(tris * 3 * 2);
+    if (textured) {
+        TcKey key = Tc_MakeKey(tpage, clut, twin);
+        // UVs past 255 wrap: decode the whole width or height then
+        if (u1 > 255 || u0 < 0) {
+            u0 = 0;
+            u1 = 255;
+        }
+        if (v1 > 255 || v0 < 0) {
+            v0 = 0;
+            v1 = 255;
+        }
+        int slot = PrepareTexture(&key, u0, v0, u1, v1);
+        if (slot == TC_NO_SLOT) {
+            return;
+        }
+        unsigned classes = tc.slots[slot].classes;
+        if (!classes) {
+            return; // every texel is transparent
+        }
+        s.tex = (s8)slot;
+        if (!semi) {
+            s.pass = PASS_OPAQUE;
+            passes[0] = s;
+        } else {
+            n_passes = 0;
+            if (classes & TC_HAS_OPAQUE) {
+                passes[n_passes] = s;
+                passes[n_passes].pass = PASS_NOSTP;
+                passes[n_passes++].blend = BLEND_NONE;
+            }
+            if (classes & TC_HAS_STP) {
+                passes[n_passes] = s;
+                passes[n_passes++].pass = PASS_STP;
+            }
+        }
+    }
+    ApplyScissor();
+    NoteGpuWrite(x0, y0, x1, y1); // whole pixels the vertices span
+    const u8 alpha = TC_ALPHA_OPAQUE;
+    for (int pass = 0; pass < n_passes; pass++) {
+        ApplyState(&passes[pass]);
+        if (textured) {
+            cur_slot = s.tex;
+        }
+        Vtx* out = &varena[vused];
+        int du = 0, dv = 0;
+        if (textured) {
+            UvShift(&p[0], &p[1], &p[2], &du, &dv);
+        }
+        out[0] = MakeVtxUv(&p[0], poly, alpha, du, dv);
+        out[1] = MakeVtxUv(&p[1], poly, alpha, du, dv);
+        out[2] = MakeVtxUv(&p[2], poly, alpha, du, dv);
+        if (n == 4) {
+            if (textured) {
+                UvShift(&p[1], &p[3], &p[2], &du, &dv);
+            }
+            out[3] = MakeVtxUv(&p[1], poly, alpha, du, dv);
+            out[4] = MakeVtxUv(&p[3], poly, alpha, du, dv);
+            out[5] = MakeVtxUv(&p[2], poly, alpha, du, dv);
+        }
+        vused += tris * 3;
+    }
+}
+
+static PVert VertexXY(u32 word, u32 color) {
+    PVert v;
+    v.x = Sign11((int)word) + off_x;
+    v.y = Sign11((int)(word >> 16)) + off_y;
+    v.u = v.v = 0;
+    v.r = (u8)color;
+    v.g = (u8)(color >> 8);
+    v.b = (u8)(color >> 16);
+    return v;
+}
+
+// the PS1 skips polygons wider than 1023 or taller than 511 pixels
+static bool TooLarge(const PVert* p, int n) {
+    for (int i = 0; i < n; i++) {
+        for (int j = i + 1; j < n; j++) {
+            if (abs(p[i].x - p[j].x) > 1023 || abs(p[i].y - p[j].y) > 511) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static int PushPolygon(u_long* words, int max_len, int code) {
+    const bool textured = (code & TEXTURED) != 0;
+    const bool gouraud = (code & GOURAUD) != 0;
+    const bool semi = (code & SEMITRANSP) != 0;
+    const bool raw = textured && (code & 1);
+    const int count = (code & EXTRA_VERTEX) ? 4 : 3;
+    const int required = 1 + count * (1 + textured) + (count - 1) * gouraud;
+    if (max_len < required) {
+        return max_len;
+    }
+    PVert v[4];
+    u16 clut = 0, tpage = cur_tpage;
+    u32 color = (u32)words[0];
+    int at = 1;
+    for (int i = 0; i < count; i++) {
+        v[i] = VertexXY((u32)words[at++], color);
+        if (textured) {
+            u32 uv = (u32)words[at++];
+            v[i].u = (int)(uv & 0xff);
+            v[i].v = (int)((uv >> 8) & 0xff);
+            if (i == 0) {
+                clut = (u16)(uv >> 16);
+            } else if (i == 1) {
+                tpage = (u16)(uv >> 16);
+            }
+        }
+        if (gouraud && i + 1 < count) {
+            color = (u32)words[at++];
+        }
+    }
+    if (!gouraud) {
+        for (int i = 1; i < count; i++) {
+            v[i].r = v[0].r;
+            v[i].g = v[0].g;
+            v[i].b = v[0].b;
+        }
+    }
+    if (TooLarge(v, count)) {
+        return at;
+    }
+    // dithering applies to shaded and to modulated textured polygons
+    bool dither = DitherOn() && (textured ? !raw : gouraud);
+    EmitPolygon(v, count, true, textured, raw, semi, dither,
+                textured ? tpage : cur_tpage, clut);
+    return at;
+}
+
+// A line as the parallelogram the software rasterizer fills (DrawLine).
+static void EmitLine(PVert a, PVert b, bool semi) {
+    int dx = abs(b.x - a.x), dy = abs(b.y - a.y);
+    if (dx > 1023 || dy > 511) {
+        return;
+    }
+    int ox, oy, ex, ey;
+    if (dx >= dy) {
+        ox = 0;
+        oy = 1;
+        ex = b.x >= a.x ? 1 : -1;
+        ey = 0;
+    } else {
+        ox = 1;
+        oy = 0;
+        ex = 0;
+        ey = b.y >= a.y ? 1 : -1;
+    }
+    PVert q[4] = {a, b, a, b};
+    if (!dx && !dy) {
+        // one pixel
+        q[1].x = a.x + 1;
+        q[2].y = a.y + 1;
+        q[3].x = a.x + 1;
+        q[3].y = a.y + 1;
+        q[1].r = q[3].r = a.r;
+        q[1].g = q[3].g = a.g;
+        q[1].b = q[3].b = a.b;
+        EmitPolygon(q, 4, true, false, false, semi, false, cur_tpage, 0);
+        return;
+    }
+    // q0 = a, q1 = b + e, q2 = a + o, q3 = b + e + o: triangles (0,1,2) and
+    // (1,3,2) as for a quad
+    q[1].x += ex;
+    q[1].y += ey;
+    q[2].x += ox;
+    q[2].y += oy;
+    q[3].x += ex + ox;
+    q[3].y += ey + oy;
+    EmitPolygon(q, 4, false, false, false, semi, DitherOn(), cur_tpage, 0);
+}
+
+static int PushLine(u_long* words, int max_len, int code) {
+    const bool gouraud = (code & GOURAUD) != 0;
+    const bool semi = (code & SEMITRANSP) != 0;
+    int points = ((code >> 2) & 3) + 1;
+    const bool padding = points != 1;
+    if (points == 1) {
+        points = 2;
+    }
+    const int required = 1 + points + (points - 1) * gouraud + padding;
+    if (max_len < required) {
+        return max_len;
+    }
+    u32 color = (u32)words[0];
+    int at = 1;
+    PVert prev = {0};
+    for (int i = 0; i < points; i++) {
+        PVert cur = VertexXY((u32)words[at++], color);
+        if (i) {
+            EmitLine(prev, cur, semi);
+        }
+        prev = cur;
+        if (gouraud && i + 1 < points) {
+            color = (u32)words[at++];
+        }
+    }
+    if (padding) {
+        at++;
+    }
+    return at;
+}
+
+static int PushRect(u_long* words, int max_len, int code) {
+    const bool textured = (code & TEXTURED) != 0;
+    const bool semi = (code & SEMITRANSP) != 0;
+    const bool raw = textured && (code & 1);
+    const int required = 2 + textured + ((code & 0x18) == 0);
+    if (max_len < required) {
+        return max_len;
+    }
+    int at = 1;
+    PVert o = VertexXY((u32)words[at++], (u32)words[0]);
+    u16 clut = 0;
+    if (textured) {
+        u32 uv = (u32)words[at++];
+        o.u = (int)(uv & 0xff);
+        o.v = (int)((uv >> 8) & 0xff);
+        clut = (u16)(uv >> 16);
+    }
+    int w, h;
+    switch (code & 0x18) {
+    case 0x00:
+        w = (int)(words[at] & 0x3ff);
+        h = (int)((words[at++] >> 16) & 0x1ff);
+        break;
+    case 0x08:
+        w = h = 1;
+        break;
+    case 0x10:
+        w = h = 8;
+        break;
+    default:
+        w = h = 16;
+        break;
+    }
+    if (w <= 0 || h <= 0) {
+        return at;
+    }
+    PVert q[4] = {o, o, o, o};
+    q[1].x += w;
+    q[1].u += w;
+    q[2].y += h;
+    q[2].v += h;
+    q[3].x += w;
+    q[3].u += w;
+    q[3].y += h;
+    q[3].v += h;
+    // sprites are not dithered (sdl3_software.c's RasterSprite)
+    EmitPolygon(q, 4, true, textured, raw, semi, false, cur_tpage, clut);
+    return at;
+}
+
+int Draw_PushPrim(u_long* packets, int max_len) {
+    if (max_len <= 0) {
+        return 0;
+    }
+    if (!is_init && !InitPlatform()) {
+        return max_len;
+    }
+    int code = (int)(packets[0] >> 24) & 0xFF;
+    if ((code & 0x60) == 0x60) {
+        return PushRect(packets, max_len, code);
+    }
+    if ((code & 0x60) == 0x40) {
+        return PushLine(packets, max_len, code);
+    }
+    if ((code & 0xE0) == 0x20) {
+        return PushPolygon(packets, max_len, code);
+    }
+    WARNF("unsupported GP0 primitive %02x", code);
+    return 1;
+}
+
+// ===== image transfers =====
+
+// The shadow holds what the GPU will have in every block the rectangle
+// covers whole: those blocks need no readback.
+static void MarkCovered(int x, int y, int w, int h) {
+    for (int by = y / TC_VBLOCK; by <= (y + h - 1) / TC_VBLOCK; by++) {
+        for (int bx = x / TC_VBLOCK; bx <= (x + w - 1) / TC_VBLOCK; bx++) {
+            if (bx * TC_VBLOCK >= x && by * TC_VBLOCK >= y &&
+                (bx + 1) * TC_VBLOCK <= x + w &&
+                (by + 1) * TC_VBLOCK <= y + h) {
+                gpu_dirty[by * TC_VBLOCKS_X + bx] = false;
+            }
+        }
+    }
+}
+
+// Uploads [x, x+w) x [y, y+h) of the shadow through the staging texture.
+static void UploadRect(int x, int y, int w, int h) {
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+    // room first, so that the frame marked below is the one that draws
+    Reserve(6);
+    // the staging texels of this frame's earlier uploads are still to be
+    // read by the GPU
+    int bx0 = x / TC_VBLOCK, bx1 = (x + w - 1) / TC_VBLOCK;
+    int by0 = y / TC_VBLOCK, by1 = (y + h - 1) / TC_VBLOCK;
+    bool busy = false;
+    for (int by = by0; by <= by1 && !busy; by++) {
+        for (int bx = bx0; bx <= bx1; bx++) {
+            if (staged_frame[by * TC_VBLOCKS_X + bx] == frame_id) {
+                busy = true;
+                break;
+            }
+        }
+    }
+    if (busy) {
+        fs.forced_flushes++;
+        SyncGpu();
+        Reserve(6);
+    }
+    for (int by = by0; by <= by1; by++) {
+        for (int bx = bx0; bx <= bx1; bx++) {
+            staged_frame[by * TC_VBLOCKS_X + bx] = frame_id;
+        }
+    }
+    u16* stage = stage_tex.data;
+    for (int j = y; j < y + h; j++) {
+        const u16* src = &shadow[j * VRAM_W];
+        for (int i = x; i < x + w; i++) {
+            stage[Tc_ImageIndex((u32)i, (u32)j, VRAM_W, VRAM_H)] =
+                Tc_Ps1ToRgba5551(src[i]);
+        }
+    }
+    const u32 strip = VRAM_W * 8 * sizeof(u16);
+    int strip0 = (VRAM_H - (y + h)) / 8, strip1 = (VRAM_H - 1 - y) / 8;
+    GSPGPU_FlushDataCache(
+        (u8*)stage + strip0 * strip, (u32)(strip1 - strip0 + 1) * strip);
+
+    // a copy, not a draw: no draw area, no mask (as sdl3_software.c)
+    int sx0 = area_x0, sy0 = area_y0, sx1 = area_x1, sy1 = area_y1;
+    area_x0 = area_y0 = 0;
+    area_x1 = VRAM_W - 1;
+    area_y1 = VRAM_H - 1;
+    ApplyScissor();
+    DrawState s = {0};
+    s.tex = TEX_STAGE;
+    s.raw = true;
+    s.pass = PASS_ALL;
+    ApplyState(&s);
+    PVert q[4];
+    for (int i = 0; i < 4; i++) {
+        q[i].x = q[i].u = x + (i & 1 ? w : 0);
+        q[i].y = q[i].v = y + (i & 2 ? h : 0);
+        q[i].r = q[i].g = q[i].b = 0xFF;
+    }
+    Vtx* out = &varena[vused];
+    out[0] = MakeVtx(&q[0], false, 0xFF);
+    out[1] = MakeVtx(&q[1], false, 0xFF);
+    out[2] = MakeVtx(&q[2], false, 0xFF);
+    out[3] = MakeVtx(&q[1], false, 0xFF);
+    out[4] = MakeVtx(&q[3], false, 0xFF);
+    out[5] = MakeVtx(&q[2], false, 0xFF);
+    vused += 6;
+    area_x0 = sx0;
+    area_y0 = sy0;
+    area_x1 = sx1;
+    area_y1 = sy1;
+    Tc_NoteWrite(&tc, x, y, w, h);
+    MarkCovered(x, y, w, h);
+}
+
+static bool ClipRect(const RECT* r, int* x, int* y, int* w, int* h) {
+    int x0 = CLAMP(r->x, 0, VRAM_W), y0 = CLAMP(r->y, 0, VRAM_H);
+    int x1 = CLAMP(r->x + r->w, 0, VRAM_W), y1 = CLAMP(r->y + r->h, 0, VRAM_H);
+    *x = x0;
+    *y = y0;
+    *w = x1 - x0;
+    *h = y1 - y0;
+    return *w > 0 && *h > 0;
+}
+
+void Draw_ClearImage(RECT* rect, u_char r, u_char g, u_char b) {
+    int x, y, w, h;
+    if (!is_init && !InitPlatform()) {
+        return;
+    }
+    if (!ClipRect(rect, &x, &y, &w, &h)) {
+        return;
+    }
+    // CPU: the shadow. A block the fill covers whole is up to date after
+    // it, unless masked pixels the GPU drew survive in it.
+    u16 color = (u16)((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10) |
+                      (mask_set ? 0x8000 : 0));
+    for (int j = y; j < y + h; j++) {
+        u16* p = &shadow[j * VRAM_W + x];
+        for (int i = 0; i < w; i++) {
+            if (!mask_check || !(p[i] & 0x8000)) {
+                p[i] = color;
+            }
+        }
+    }
+    // GPU: a quad of the colour, outside the draw area
+    Reserve(6);
+    int sx0 = area_x0, sy0 = area_y0, sx1 = area_x1, sy1 = area_y1;
+    area_x0 = x;
+    area_y0 = y;
+    area_x1 = x + w - 1;
+    area_y1 = y + h - 1;
+    ApplyScissor();
+    DrawState s = {0};
+    s.tex = TEX_NONE;
+    s.pass = PASS_ALL;
+    s.set_mask = mask_set;
+    s.check_mask = mask_check;
+    ApplyState(&s);
+    PVert q[4];
+    for (int i = 0; i < 4; i++) {
+        q[i].x = x + (i & 1 ? w : 0);
+        q[i].y = y + (i & 2 ? h : 0);
+        q[i].u = q[i].v = 0;
+        // 8-bit channels whose top 5 bits are the PS1 colour
+        q[i].r = (u8)(r & 0xF8);
+        q[i].g = (u8)(g & 0xF8);
+        q[i].b = (u8)(b & 0xF8);
+    }
+    Vtx* out = &varena[vused];
+    out[0] = MakeVtx(&q[0], false, TC_ALPHA_OPAQUE);
+    out[1] = MakeVtx(&q[1], false, TC_ALPHA_OPAQUE);
+    out[2] = MakeVtx(&q[2], false, TC_ALPHA_OPAQUE);
+    out[3] = MakeVtx(&q[1], false, TC_ALPHA_OPAQUE);
+    out[4] = MakeVtx(&q[3], false, TC_ALPHA_OPAQUE);
+    out[5] = MakeVtx(&q[2], false, TC_ALPHA_OPAQUE);
+    vused += 6;
+    area_x0 = sx0;
+    area_y0 = sy0;
+    area_x1 = sx1;
+    area_y1 = sy1;
+
+    Tc_NoteWrite(&tc, x, y, w, h);
+    if (!mask_check) {
+        MarkCovered(x, y, w, h);
+    }
+}
+
+void Draw_LoadImage(RECT* rect, u_long* p) {
+    int x, y, w, h;
+    if (!is_init && !InitPlatform()) {
+        return;
+    }
+    if (!ClipRect(rect, &x, &y, &w, &h)) {
+        return;
+    }
+    const u16* src = (const u16*)p;
+    for (int j = 0; j < h; j++) {
+        memcpy(&shadow[(y + j) * VRAM_W + x],
+               &src[(y + j - rect->y) * rect->w + (x - rect->x)],
+               (size_t)w * sizeof(u16));
+    }
+    UploadRect(x, y, w, h);
+}
+
+void Draw_StoreImage(RECT* rect, u_long* p) {
+    if (!is_init && !InitPlatform()) {
+        return;
+    }
+    if (rect->w <= 0 || rect->h <= 0) {
+        return;
+    }
+    if (RectDirty(rect->x, rect->y, rect->w, rect->h)) {
+        Readback();
+    }
+    u16* dst = (u16*)p;
+    for (int j = 0; j < rect->h; j++) {
+        for (int i = 0; i < rect->w; i++) {
+            int vx = rect->x + i, vy = rect->y + j;
+            dst[j * rect->w + i] =
+                ((unsigned)vx < VRAM_W && (unsigned)vy < VRAM_H)
+                    ? shadow[vy * VRAM_W + vx]
+                    : 0;
+        }
+    }
+}
+
+void Draw_MoveImage(RECT* rect, unsigned int x, unsigned int y) {
+    if (!is_init && !InitPlatform()) {
+        return;
+    }
+    int src_x = CLAMP(rect->x, 0, VRAM_W - 1);
+    int src_y = CLAMP(rect->y, 0, VRAM_H - 1);
+    int dst_x = CLAMP((int)x, 0, VRAM_W - 1);
+    int dst_y = CLAMP((int)y, 0, VRAM_H - 1);
+    int w = CLAMP(rect->w, 0, MIN(VRAM_W - src_x, VRAM_W - dst_x));
+    int h = CLAMP(rect->h, 0, MIN(VRAM_H - src_y, VRAM_H - dst_y));
+    if (!w || !h) {
+        return;
+    }
+    if (RectDirty(src_x, src_y, w, h) || RectDirty(dst_x, dst_y, w, h)) {
+        // the destination too: UploadRect overwrites all of it from the
+        // shadow
+        Readback();
+    }
+    for (int row = 0; row < h; row++) {
+        memmove(&shadow[(dst_y + row) * VRAM_W + dst_x],
+                &shadow[(src_y + row) * VRAM_W + src_x],
+                (size_t)w * sizeof(u16));
+    }
+    UploadRect(dst_x, dst_y, w, h);
+}
+
+void Draw_ResetBuffer(void) {}
+
+void Draw_FlushBuffer(void) {}
+
+// image transfers complete before they return
+int Draw_ExequeSync(void) { return 0; }
+
+// ===== drawing environment =====
+
+void Draw_Reset(void) {
+    if (!is_init && !InitPlatform()) {
+        return;
+    }
+    cur_tpage = 0;
+    env_dither = false;
+    twin = 0;
+    off_x = off_y = 0;
+    area_x0 = area_y0 = 0;
+    area_x1 = VRAM_W - 1;
+    area_y1 = VRAM_H - 1;
+    mask_set = mask_check = false;
+    display_enabled = true;
+}
+
+void Draw_DisplayEnable(unsigned int on) { display_enabled = on != 0; }
+
+void Draw_DisplayArea(unsigned int x, unsigned int y) {
+    disp_x = (int)(x & (VRAM_W - 1));
+    disp_y = (int)(y & (VRAM_H - 1));
+}
+
+void Draw_DisplayHorizontalRange(unsigned int start, unsigned int end) {
+    disp_range_w = (int)(end - start) / 10;
+}
+
+void Draw_DisplayVerticalRange(unsigned int start, int unsigned end) {
+    (void)start;
+    (void)end;
+}
+
+void Draw_SetDisplayMode(DisplayMode* mode) {
+    if (mode->reversed) {
+        WARNF("reverse mode not supported");
+    }
+    if (mode->horizontal_resolution_384) {
+        game_w = 384;
+    } else {
+        static const int widths[] = {256, 320, 512, 640};
+        game_w = widths[mode->horizontal_resolution];
+    }
+    game_h = mode->vertical_resolution ? 480 : 240;
+    display_rgb24 = mode->rgb24 != 0;
+}
+
+void Draw_PutDispEnv(DISPENV* disp) { (void)disp; }
+
+void Draw_SetTexpageMode(ParamDrawTexpageMode* p) {
+    cur_tpage = *(u_short*)p & 0x1FF;
+    env_dither = p->dither != 0;
+    if (p->tex_flip_x || p->tex_flip_y) {
+        LOG_ONCE("texture page flipping not implemented");
+    }
+}
+
+void Draw_SetTextureWindow(unsigned int mask_x, unsigned int mask_y,
+                           unsigned int off_x_, unsigned int off_y_) {
+    mask_x &= 31;
+    mask_y &= 31;
+    // a key only holds the bits that change what is sampled
+    twin = mask_x | (mask_y << 5) | ((off_x_ & mask_x) << 10) |
+           ((off_y_ & mask_y) << 15);
+}
+
+void Draw_SetAreaStart(int x, int y) {
+    area_x0 = x;
+    area_y0 = y;
+}
+
+void Draw_SetAreaEnd(int x, int y) {
+    area_x1 = x;
+    area_y1 = y;
+}
+
+void Draw_SetOffset(int x, int y) {
+    off_x = Sign11(x);
+    off_y = Sign11(y);
+}
+
+void Draw_SetMask(int bit0, int bit1) {
+    mask_set = bit0 != 0;
+    mask_check = bit1 != 0;
+}
+
+// ===== presenting =====
+
+// Top screen rectangle showing the PS1 display area.
+static void PresentRect(int* x, int* y, int* w, int* h) {
+    VideoLayoutIn in = {0};
+    in.fb = (PsyzSize){game_w, game_h};
+    in.aspect = aspect_mode;
+    in.range_w = disp_range_w;
+    int shown = (int)VideoLayout_ShownWidth(&in, in.fb);
+    // the game height fills the screen height
+    int ph = TOP_H;
+    int pw = shown * TOP_H / game_h;
+    if (pw > TOP_W) {
+        ph = ph * TOP_W / pw;
+        pw = TOP_W;
+    }
+    *w = pw;
+    *h = ph;
+    *x = (TOP_W - pw) / 2;
+    *y = (TOP_H - ph) / 2;
+}
+
+// 24-bit modes: the display area's bytes are RGB triplets, converted on the
+// CPU into rgb24_tex.
+static bool UpdateRgb24(void) {
+    if (!rgb24_tex.data &&
+        !C3D_TexInit(&rgb24_tex, VRAM_W, VRAM_H, GPU_RGBA8)) {
+        LOG_ONCE("no memory for the 24-bit display");
+        return false;
+    }
+    int w = MIN(game_w, VRAM_W), h = MIN(game_h, VRAM_H);
+    if (RectDirty(disp_x, disp_y, (w * 3 + 1) / 2, h)) {
+        Readback();
+    }
+    u32* dst = rgb24_tex.data;
+    for (int j = 0; j < h; j++) {
+        int vy = (disp_y + j) & (VRAM_H - 1);
+        const u16* row = &shadow[vy * VRAM_W];
+        for (int i = 0; i < w; i++) {
+            u8 c[3];
+            for (int k = 0; k < 3; k++) {
+                int byte = i * 3 + k;
+                u16 hw = row[(disp_x + byte / 2) & (VRAM_W - 1)];
+                c[k] = (u8)(byte & 1 ? hw >> 8 : hw);
+            }
+            dst[Tc_ImageIndex((u32)i, (u32)j, VRAM_W, VRAM_H)] =
+                ((u32)c[0] << 24) | ((u32)c[1] << 16) | ((u32)c[2] << 8) | 0xFF;
+        }
+    }
+    GSPGPU_FlushDataCache(dst, VRAM_W * VRAM_H * sizeof(u32));
+    return true;
+}
+
+static void Present(void) {
+    bool rgb24 = display_rgb24 && display_enabled && UpdateRgb24();
+    BeginFrame();
+    FlushBatch();
+    C3D_RenderTargetClear(top_rt, C3D_CLEAR_ALL, 0x000000FF, 0);
+    if (display_enabled) {
+        int x, y, w, h;
+        PresentRect(&x, &y, &w, &h);
+        C3D_FrameDrawOn(top_rt);
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, loc_proj, &proj_top);
+        C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+        DrawState s = {0};
+        s.tex = rgb24 ? TEX_RGB24 : TEX_VRAM;
+        s.raw = true;
+        s.pass = PASS_ALL;
+        s.linear = w != game_w || h != game_h;
+        state_valid = false; // the target changed
+        ApplyState(&s);
+        // the colour is the texel as is: alpha (the mask bit) must not show
+        C3D_TexEnv* env = C3D_GetTexEnv(0);
+        C3D_TexEnvSrc(env, C3D_Alpha, GPU_CONSTANT, 0, 0);
+        C3D_TexEnvColor(env, 0xFFFFFFFF);
+        int sx = rgb24 ? 0 : disp_x, sy = rgb24 ? 0 : disp_y;
+        PVert q[4];
+        for (int i = 0; i < 4; i++) {
+            q[i].x = x + (i & 1 ? w : 0);
+            q[i].y = y + (i & 2 ? h : 0);
+            q[i].u = sx + (i & 1 ? game_w : 0);
+            q[i].v = sy + (i & 2 ? game_h : 0);
+            q[i].r = q[i].g = q[i].b = 0xFF;
+        }
+        if (vused + 6 <= vcap) {
+            Vtx* out = &varena[vused];
+            out[0] = MakeVtx(&q[0], false, 0xFF);
+            out[1] = MakeVtx(&q[1], false, 0xFF);
+            out[2] = MakeVtx(&q[2], false, 0xFF);
+            out[3] = MakeVtx(&q[1], false, 0xFF);
+            out[4] = MakeVtx(&q[3], false, 0xFF);
+            out[5] = MakeVtx(&q[2], false, 0xFF);
+            vused += 6;
+        }
+        FlushBatch();
+    } else {
+        C3D_FrameDrawOn(top_rt); // so that the cleared target is shown
+    }
+    state_valid = false;
+    EndFrame();
+}
+
+// ===== statistics =====
+
+static double Ms(u64 ticks) { return Psyz_3dsTicksToUs(ticks) / 1000.0; }
+
+static void ShowStats(void) {
+    if (!STATS_ENABLED) {
+        return;
+    }
+    u64 now = svcGetSystemTick();
+    stats_window_frames++;
+    if (now - stats_window_start < SYSCLOCK_ARM11) {
+        return;
+    }
+    // per-frame averages over the last second
+    const double n = stats_window_frames;
+    FrameStats d = fs;
+    d.cpu_ticks -= fs_shown.cpu_ticks;
+    d.begin_wait -= fs_shown.begin_wait;
+    d.sync_wait -= fs_shown.sync_wait;
+    d.vblank_wait -= fs_shown.vblank_wait;
+    d.decode_ticks -= fs_shown.decode_ticks;
+    d.readbacks -= fs_shown.readbacks;
+    d.forced_flushes -= fs_shown.forced_flushes;
+    d.draw_calls -= fs_shown.draw_calls;
+    d.vertices -= fs_shown.vertices;
+    double fps = n * SYSCLOCK_ARM11 / (double)(now - stats_window_start);
+    double mix_us;
+    unsigned underruns;
+    int audio_core;
+    Psyz_3dsAudioStats(&mix_us, &underruns, &audio_core);
+
+    char text[512];
+    int len = snprintf(
+        text, sizeof(text),
+        "\x1b[1;1H%5.1f fps  cpu %5.2f ms  gpu %5.2f ms\x1b[K\n"
+        "wait: frame %5.2f sync %5.2f vbl %5.2f\x1b[K\n"
+        "calls %5.0f verts %6.0f cmdbuf %3.0f%%\x1b[K\n"
+        "tex hit %u miss %u inv %u dec %.2f ms\x1b[K\n"
+        "readback %4.1f flush %4.1f /frame\x1b[K\n"
+        "spu %4.0f us/buf, %u underruns, core %d\x1b[K",
+        fps, Ms(d.cpu_ticks) / n, (double)C3D_GetDrawingTime(),
+        Ms(d.begin_wait) / n, Ms(d.sync_wait) / n, Ms(d.vblank_wait) / n,
+        d.draw_calls / n, d.vertices / n, (double)C3D_GetCmdBufUsage() * 100.0,
+        (unsigned)tc.stats.hits, (unsigned)tc.stats.misses,
+        (unsigned)tc.stats.invalidations, Ms(d.decode_ticks) / n,
+        d.readbacks / n, d.forced_flushes / n, mix_us, underruns, audio_core);
+    if (len > 0) {
+        Psyz_3dsStatsPrint(text, MIN((size_t)len, sizeof(text) - 1));
+    }
+
+    // every 10 s in the log too: 3dslink -s sends it back to the host
+    static int windows;
+    if (++windows % 10 == 0) {
+        INFOF("frame: %.1f fps cpu %.2f ms gpu %.2f ms wait %.2f+%.2f ms "
+              "vblank %.2f ms; %.0f calls %.0f verts; tex dec %.2f ms; "
+              "readbacks %.1f flushes %.1f; spu %.0f us/buf %u underruns",
+              fps, Ms(d.cpu_ticks) / n, (double)C3D_GetDrawingTime(),
+              Ms(d.begin_wait) / n, Ms(d.sync_wait) / n, Ms(d.vblank_wait) / n,
+              d.draw_calls / n, d.vertices / n, Ms(d.decode_ticks) / n,
+              d.readbacks / n, d.forced_flushes / n, mix_us, underruns);
+    }
+
+    memset(&tc.stats, 0, sizeof(tc.stats));
+    fs_shown = fs;
+    stats_window_start = now;
+    stats_window_frames = 0;
+}
+
+// ===== video API =====
+
+int Psyz_VideoVSync(int mode) {
+    if (!is_init && !InitPlatform()) {
+        return 0;
+    }
+    if (mode < 0) {
+        return (int)C3D_FrameCounter(0);
+    }
+    u64 now = svcGetSystemTick();
+    // a line is approximated as 64 us
+    int ret =
+        (int)(((u64)Psyz_3dsTicksToUs(now - fs.vsync_tick) >> 6) & 0xFFFF);
+    if (mode == 1) {
+        return ret;
+    }
+    u64 waits_before = fs.begin_wait + fs.sync_wait;
+    u64 cpu = now - fs.vsync_tick;
+    Present();
+    Psyz_3dsPollSystem();
+    u64 t0 = svcGetSystemTick();
+    if (vsync_mode != PSYZ_VSYNC_LIMITLESS) {
+        // Present queued the frame; citro3d shows it at a vertical blank
+        u32 target = C3D_FrameCounter(0) + (u32)MAX(mode, 1);
+        do {
+            gspWaitForVBlank();
+        } while ((s32)(C3D_FrameCounter(0) - target) < 0 && mode > 1);
+    }
+    u64 end = svcGetSystemTick();
+    fs.vblank_wait += end - t0;
+    u64 waits = fs.begin_wait + fs.sync_wait - waits_before;
+    fs.cpu_ticks += cpu > waits ? cpu - waits : 0;
+    last_frame_ticks = end - fs.vsync_tick;
+    last_draw_ticks = t0 - fs.vsync_tick;
+    fs.vsync_tick = end;
+    fs.frames++;
+    ShowStats();
+    return ret;
+}
+
+int Psyz_VideoSetVsyncMode(PsyzVsyncMode mode) {
+    switch (mode) {
+    case PSYZ_VSYNC_AUTO:
+    case PSYZ_VSYNC_ON:
+    case PSYZ_VSYNC_OFF:
+    case PSYZ_VSYNC_LIMITLESS:
+        vsync_mode = mode;
+        return 0;
+    default:
+        return -1;
+    }
+}
+
+PsyzVsyncMode Psyz_VideoGetVsyncMode(void) { return vsync_mode; }
+
+int Psyz_VideoSetDitheringMode(PsyzDitherMode mode) {
+    switch (mode) {
+    case PSYZ_DITHER_AUTO:
+    case PSYZ_DITHER_OFF:
+        dither_mode = mode;
+        return 0;
+    default:
+        return -1;
+    }
+}
+
+PsyzDitherMode Psyz_VideoGetDitheringMode(void) { return dither_mode; }
+
+int Psyz_VideoSetAspectMode(PsyzAspectMode mode) {
+    switch (mode) {
+    case PSYZ_ASPECT_DISPLAY:
+    case PSYZ_ASPECT_SQUARE:
+        aspect_mode = mode;
+        return 0;
+    default:
+        return -1;
+    }
+}
+
+PsyzAspectMode Psyz_VideoGetAspectMode(void) { return aspect_mode; }
+
+PsyzSize Psyz_VideoGetDisplaySize(void) {
+    PsyzSize s = {TOP_W, TOP_H};
+    return s;
+}
+
+int Psyz_VideoSimulateDisplay(PsyzSize size) {
+    if (size.w == 0 && size.h == 0) {
+        return 0;
+    }
+    return size.w == TOP_W && size.h == TOP_H ? 0 : -1;
+}
+
+// The PS1 framebuffer is shown as is: no wider canvas (native resolution).
+int Psyz_VideoSetResolution(PsyzSize size) {
+    return size.w == 0 && size.h == 0 ? 0 : -1;
+}
+
+int Psyz_VideoSetAnchor(PsyzAnchor anchor) {
+    if (!VideoLayout_IsValidAnchor(anchor)) {
+        return -1;
+    }
+    video_anchor = anchor;
+    return 0;
+}
+
+PsyzAnchor Psyz_VideoGetAnchor(void) { return video_anchor; }
+
+PsyzRect Psyz_VideoGetDrawArea(void) {
+    return Psyz_RectFromSize(0, 0, game_w, game_h);
+}
+
+int Psyz_VideoStats(PsyzVideoStats* stats) {
+    if (!stats || !is_init) {
+        return -1;
+    }
+    memset(stats, 0, sizeof(*stats));
+    stats->last_frame_time_us = Psyz_3dsTicksToUs(last_frame_ticks);
+    stats->last_draw_time_us = Psyz_3dsTicksToUs(last_draw_ticks);
+    stats->target_frame_time_us = 1000000.0 / 60.0;
+    stats->total_frames = fs.frames;
+    stats->using_driver_vsync = vsync_mode != PSYZ_VSYNC_LIMITLESS;
+    return 0;
+}
+
+static unsigned char* AllocRgb888(int x, int y, int w, int h) {
+    unsigned char* out = malloc((size_t)w * h * 3);
+    if (!out) {
+        return NULL;
+    }
+    unsigned char* p = out;
+    for (int j = 0; j < h; j++) {
+        const u16* row = &shadow[((y + j) & (VRAM_H - 1)) * VRAM_W];
+        for (int i = 0; i < w; i++) {
+            u16 c = row[(x + i) & (VRAM_W - 1)];
+            u8 r = c & 31, g = (c >> 5) & 31, b = (c >> 10) & 31;
+            *p++ = (u8)((r << 3) | (r >> 2));
+            *p++ = (u8)((g << 3) | (g >> 2));
+            *p++ = (u8)((b << 3) | (b >> 2));
+        }
+    }
+    return out;
+}
+
+unsigned char* Psyz_VideoAllocCapturedFrame(int* w, int* h) {
+    if (!is_init && !InitPlatform()) {
+        return NULL;
+    }
+    Readback();
+    *w = game_w;
+    *h = game_h;
+    if (!display_rgb24) {
+        return AllocRgb888(disp_x, disp_y, game_w, game_h);
+    }
+    unsigned char* out = malloc((size_t)game_w * game_h * 3);
+    if (!out) {
+        return NULL;
+    }
+    for (int j = 0; j < game_h; j++) {
+        const u16* row = &shadow[((disp_y + j) & (VRAM_H - 1)) * VRAM_W];
+        for (int i = 0; i < game_w * 3; i++) {
+            u16 hw = row[(disp_x + i / 2) & (VRAM_W - 1)];
+            out[(size_t)j * game_w * 3 + i] = (u8)(i & 1 ? hw >> 8 : hw);
+        }
+    }
+    return out;
+}
+
+unsigned char* Psyz_VideoAllocVramDump(int* w, int* h) {
+    if (!is_init && !InitPlatform()) {
+        return NULL;
+    }
+    Readback();
+    *w = VRAM_W;
+    *h = VRAM_H;
+    return AllocRgb888(0, 0, VRAM_W, VRAM_H);
+}

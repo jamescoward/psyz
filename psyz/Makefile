@@ -1,7 +1,7 @@
 CMAKE_GEN ?= Ninja
 CMAKE_BUILD_TYPE ?= Release
 
-.PHONY: all clean format test test-linux32 test-psp-emu test-psp-hw test-ps1-emu test-ps1-hw test-android test-wine help
+.PHONY: all clean format test test-linux32 test-psp-emu test-psp-hw test-3ds test-3ds-emu test-3ds-hw test-ps1-emu test-ps1-hw test-android test-wine help
 
 all: build/native/libpsyz.a
 
@@ -58,6 +58,22 @@ test-psp-hw:
 	$(PSP_TEST_CMAKE) -DBUILD_PRX=ON -DIS_PPSSPP_EMU=0
 	cmake --build tests/build/psp
 	$(ZTEST_RUN) psp-hw --exe tests/psyz_tests_psp.prx --workdir tests $(RUNNER_ARGS)
+
+# New 3DS: tests/psyz_tests_3ds.3dsx, with the expected images in its romfs.
+# test-3ds-emu runs it in Azahar with tools/3ds/run.sh (needs Docker); it
+# cannot pass a filter. test-3ds-hw sends it to the Homebrew Launcher with
+# 3dslink and reads the results back; set ZTEST_3DS_ADDRESS to the console's
+# IP address to skip the discovery.
+N3DS_TEST_CMAKE = cmake -G$(CMAKE_GEN) --log-level=WARNING -DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/src/3ds/3ds.cmake -DCMAKE_BUILD_TYPE=Debug -S tests/ -B tests/build/3ds
+test-3ds:
+	$(N3DS_TEST_CMAKE)
+	cmake --build tests/build/3ds
+
+test-3ds-emu: test-3ds
+	$(ZTEST_RUN) 3ds-emu --exe tests/psyz_tests_3ds.3dsx --workdir tests $(RUNNER_ARGS)
+
+test-3ds-hw: test-3ds
+	$(ZTEST_RUN) 3ds-hw --exe tests/psyz_tests_3ds.3dsx --workdir tests $(RUNNER_ARGS)
 
 # PS1 builds link the real PSY-Q libraries through nugget. Pass zrunner options
 # with RUNNER_ARGS, e.g. --bios=<image> for pcsx-redux or --serial=<port>.

@@ -240,6 +240,13 @@ static unsigned char* load_expected(
     snprintf(path, sizeof(path), "expected/spu/%s%s", name, ext);
     *size = 0;
     f = fopen(path, "rb");
+#ifdef __3DS__
+    if (!f) { // a .3dsx carries expected/ in its romfs
+        char romfs_path[sizeof(path) + 8];
+        snprintf(romfs_path, sizeof(romfs_path), "romfs:/%s", path);
+        f = fopen(romfs_path, "rb");
+    }
+#endif
     if (!f) {
         zfail("cannot open %s: %s", what, path);
         return NULL;

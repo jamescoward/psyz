@@ -3,6 +3,7 @@
 # Sets the user-visible name of a game, for every supported configuration:
 #   - SDL3: the initial window title, instead of "PSY-Z" as placeholder.
 #   - PSP: set the game title on the XBM
+#   - New 3DS: set the title in the SMDH and build the .3dsx
 
 function(psyz_title target title)
     set(max_len 255)
@@ -20,5 +21,7 @@ function(psyz_title target title)
 
     if(PSP)
         psyz_psp_title(${target} "${title}")
+    elseif(NINTENDO_3DS)
+        psyz_3ds_title(${target} "${title}")
     endif()
 endfunction()

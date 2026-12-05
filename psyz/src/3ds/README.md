@@ -1,0 +1,267 @@
+# New Nintendo 3DS backend
+
+PSY-Z on the New 3DS family, as a Homebrew Launcher `.3dsx`. The backend drives
+libctru, citro3d and NDSP directly; it does not use SDL. Its layout mirrors
+`src/psp/`.
+
+| File | What it does |
+| --- | --- |
+| `3ds.cmake` | Toolchain shim over devkitPro's `3DS.cmake`. Turns `PSYZ_ARENA_TAG` on and provides `psyz_3ds_title` (SMDH plus `.3dsx`, with an optional romfs). |
+| `3ds_os.c` | Start-up, the PS1 RAM arena, threads, locks, bells, time, HOME and power handling. |
+| `3ds_log.c` | `psyz_log` to the bottom screen, the debugger (`svcOutputDebugString`) and `psyz.log`. |
+| `3ds_file.c` | `psyz_open` and the rest on `sdmc:/`, with relative paths falling back to `romfs:/`. Memory card and CD files work as on Unix. |
+| `3ds_input.c` | HID to libpad: buttons, Circle Pad, C-stick, ZL/ZR. |
+| `3ds_audio.c` | The software SPU (`psyz_spu.c`) on its own thread, played through one NDSP channel. |
+| `3ds_gpu.c`, `3ds_gpu.v.pica` | The citro3d renderer behind `draw.h` and the video API. |
+| `3ds_texcache.c/.h` | The renderer's CPU side, without libctru: tiling, texel formats, page decoding and the page cache. Host-tested by `tests/test_3ds_texcache.c`. |
+| `3ds_misc.c` | Stubs for PC-only functions (window, debug server, modules). |
+| `3ds_ctru.h` | Includes libctru next to PSY-Z headers (both define `s32` and `u32`). |
+
+## Building
+
+You need devkitPro with the `3ds-dev` group (devkitARM, libctru, citro3d,
+picasso, 3dsxtool). `3ds.cmake` uses `$DEVKITPRO`, or `/opt/devkitpro` when
+that is unset.
+
+```sh
+# a sample
+cmake -G Ninja -DCMAKE_TOOLCHAIN_FILE=$PWD/psyz/src/3ds/3ds.cmake \
+      -S samples/gpu_balls -B build/3ds-balls
+cmake --build build/3ds-balls            # -> build/3ds-balls/balls.3dsx
+
+# the test suite
+make -C psyz test-3ds                    # -> psyz/tests/psyz_tests_3ds.3dsx
+```
+
+Every executable that links `psyz` gets a `.3dsx`. `psyz_title()` sets its
+name; samples that never call it are named after their target. The imgui
+sample needs SDL and OpenGL and is not built.
+
+## Running
+
+**Hardware.** Copy the `.3dsx` to `sdmc:/3ds/` and start it from the Homebrew
+Launcher. You can also send it from the Homebrew Launcher's network loader
+(press Y):
+
+```sh
+3dslink -s build/3ds-balls/balls.3dsx              # -s: stdout comes back
+ZTEST_3DS_ADDRESS=192.168.1.20 make -C psyz test-3ds-hw   # the test suite
+```
+
+**Emulator.** Azahar loads a `.3dsx` directly (File > Load File). Its HLE DSP
+needs no firmware. Use the New 3DS model so that core 2 and the 804 MHz clock
+are emulated. `tools/3ds/run.sh` runs a `.3dsx` in Azahar under Docker,
+without a display, and prints the program's debug log; stdout is mirrored
+there line by line, as well as on the bottom screen.
+
+```sh
+tools/3ds/run.sh -t 30 -i "wait 20; shot balls" build/3ds-balls/balls.3dsx
+make -C psyz test-3ds-emu                # the test suite, through zrunner
+```
+
+The emulator gives a `.3dsx` no arguments, so `test-3ds-emu` always runs the
+whole suite.
+
+**Audio on hardware** needs the DSP firmware at `sdmc:/3ds/dspfirm.cdc`, dumped
+with DSP1. Without it the game runs silent and logs why.
+
+**Data folder.** This is the `.3dsx`'s own folder on the SD card. A `.3dsx`
+sent with 3dslink has no folder there and uses `sdmc:/psyz/`. Memory cards
+(`bu00/`, `bu10/`) and CD images are read and written relative to it. A
+relative path missing on the SD card is looked up in the romfs.
+
+**Controls.** Positions match the PS1 pad: X is triangle, B is cross, Y is
+square, A is circle. L and R are L1 and R1, ZL and ZR are L2 and R2. The
+Circle Pad and C-stick are the analogue sticks. HOME closes the game.
+
+## Memory and the arena
+
+The PS1 24-bit primitive tag needs the arena at a 16 MiB aligned address.
+libctru maps the application heap at `0x08000000`. `3ds_os.c` wraps
+`__system_allocateHeaps`, using `-Wl,--wrap` from `psyz/CMakeLists.txt`. The
+arena takes the first `PSYZ_ARENA_SIZE` bytes of the heap before argv, the
+main thread stack or malloc touch it. Nothing is wasted and no
+`posix_memalign` is needed. The start-up log prints where the arena is.
+
+The program image (`.data`, `.bss`) is loaded at `0x00100000`, below 16 MiB.
+A pointer to a static primitive therefore reads like a valid 24-bit offset.
+Debug builds declare the image range with `Psyz_ArenaSetHostRange`. The
+allocator then skips those offsets, and `setaddr` and `nextPrim` fault on
+them instead of silently linking into the arena. This costs the arena that
+many bytes in debug builds; release builds are unchanged.
+
+## How the renderer works
+
+* **One render target for all of VRAM.** The whole 1024x512 PS1 VRAM is one
+  RGBA5551 render target in VRAM, drawn at 1x. PS1 colours map onto it bit
+  for bit, and its alpha bit is the PS1 mask bit. The display area is scaled
+  onto the 400x240 top screen at VSync: 4:3 by default, or square pixels with
+  `PSYZ_ASPECT_SQUARE`. A 320x240 game shows 1:1 with nearest filtering;
+  other sizes are filtered bilinearly.
+* **Textures are decoded on the CPU.** The PICA200 has no paletted textures
+  and no fragment shader, so 4-bit and 8-bit pages are expanded through their
+  CLUT on the CPU. The page, depth, CLUT and texture window form the key, and
+  each page becomes a 256x256 RGBA8 texture. Pages are decoded lazily in
+  32x32 blocks, only where primitives sample, into cached slots: up to 64,
+  as many as fit while 4 MiB of linear memory stays free for the game. The alpha
+  channel holds the texel's class: transparent, opaque or semi-transparent
+  (STP). This is the PSP backend's design (`psp_gpu.c`).
+* **Cache invalidation.** VRAM is tracked in 16x16 blocks. LoadImage,
+  ClearImage, MoveImage and every draw bump the version of the blocks they
+  touch. A cached page whose page or CLUT blocks changed is decoded again. If
+  a draw of the current frame still samples the old texels, the page moves to
+  another slot.
+* **CPU shadow of VRAM.** The CPU keeps a shadow copy of VRAM. Transfers
+  write it directly. LoadImage also goes through a staging texture and a
+  copy quad. Draws only mark blocks as GPU-dirty. StoreImage, MoveImage,
+  frame capture, 24-bit display and decoding a page that was drawn into all
+  read dirty blocks back: submit the frame, wait for the GPU, and DMA the
+  target to linear memory.
+* **Fixed-function emulation.** Semi-transparency, the mask bit, dithering
+  and texture modulation are built from the texture combiner, the alpha test
+  and blending. See the comments in `3ds_gpu.c`.
+
+## Statistics
+
+The top six rows of the bottom screen show, averaged per frame over the last
+second:
+
+```
+ 60.0 fps  cpu  4.10 ms  gpu  2.31 ms     <- CPU time outside waits; citro3d's GPU time
+wait: frame  0.00 sync  0.00 vbl 11.80    <- waiting for the previous frame, GPU syncs, vblank
+calls    12 verts  24006 cmdbuf  3%       <- draw calls, vertices, command buffer use
+tex hit 3998 miss 0 inv 0 dec 0.00 ms     <- page cache, per second; decode time per frame
+readback  0.0 flush  0.0 /frame           <- full GPU syncs per frame
+spu   900 us/buf, 0 underruns, core 2     <- SPU mix time per 11.6 ms buffer
+```
+
+(The numbers above show the layout only; they were not measured.) Every 10
+seconds the same values go to the log, which `3dslink -s` sends back to the
+host. Compile psyz with `PSYZ_3DS_NO_STATS` defined to turn both off.
+
+## What maps onto the PICA200 only with a workaround
+
+These are recorded as asked; each is documented where it is implemented.
+
+1. **CLUT textures.** There are no paletted textures or fragment shaders, so
+   pages are expanded on the CPU. Rewriting a CLUT costs a decode of every
+   page that uses it.
+2. **Render to texture.** Drawing into a page and then sampling it costs a
+   full GPU sync and a readback, plus a decode. The PSP samples EDRAM
+   directly; here the CPU must convert the data.
+3. **StoreImage and MoveImage** are synchronous. Each one that touches pixels
+   drawn this frame costs a GPU sync.
+4. **Mask check with semi-transparency mode 0** (`(src+dst)/2`) is not exact.
+   The blend factors cannot combine 0.5 with the destination alpha, so masked
+   pixels are still blended (their mask bit is kept). Modes 1, 2 and 3 and
+   opaque drawing honour the mask exactly.
+5. **Lines** are drawn as the same parallelograms the software rasterizer
+   fills, not with a line primitive.
+6. **Rasterization rules.** The PS1 samples pixel corners, the PICA200 pixel
+   centres. Polygons move 6/16 pixel right and 7/16 down, which gives the
+   PS1's top-left fill rule, and each triangle's texture plane moves back by
+   the same offset so that mirrored primitives sample the PS1's texels.
+   Slanted edges can still differ by a pixel: the PS1 steps them in fixed
+   point (`polygon_corner_sampling` differs in 20 pixels and is skipped).
+7. **Colour precision.**
+   * Texels widen to 8 bits as `c << 3`, as on the PS1. Writes to RGBA5551
+     truncate to 5 bits (seen in Azahar; not yet verified on hardware).
+   * The texture combiner modulates as `2 x round(texel x colour / 255)`
+     (measured in Azahar over every texel and colour), against the PS1's
+     `texel x colour / 128`. Modulation by 128 is exact; 13% of other texel
+     and colour pairs come out one 5-bit step brighter. A CPU table over the
+     vertex colours could bring that to 3%, but would be tuned to the
+     emulator's rounding; it is not done. The tests allow one step.
+   * Blending runs at 8 bits per channel.
+   * The dither texture adds `d - 0.5/255`.
+8. **Texture cache capacity.** Each page and CLUT pair a frame samples takes
+   a slot. A frame that samples more pairs than there are slots misses on
+   every lookup, and each miss needs a new GPU frame. With 24 slots,
+   gpu_balls (32 CLUTs) ran at 8 fps; with 64 it does not miss.
+9. **One draw call per texture.** Changing the sampled slot ends the batch,
+   so sprites that alternate CLUTs cost a draw call each (gpu_balls: one per
+   sprite). An atlas of several pages per texture would batch them.
+10. **Not implemented:**
+   * texture page flip bits (logged once);
+   * horizontal grids other than 1:1;
+   * internal resolution scaling and wider native canvases
+     (`Psyz_VideoSetResolution` accepts only the default).
+
+## Verification status
+
+* **Built:** every sample except imgui, and the test suite, in Release and
+  Debug.
+* **Tested on the host** (Linux, every `make test` run):
+  * texture conversion, swizzling and CLUT decoding, compared texel by texel
+    with the PS1 sampler for every depth with and without texture windows;
+  * cache invalidation, slot moves and busy-slot handling;
+  * the arena host range.
+* **Tested in Azahar** (`make test-3ds-emu`): 534 tests pass, none fail and
+  61 are skipped (the features above that are not implemented, and
+  `polygon_corner_sampling`). gpu_hello, gpu_balls, gpu_shapes, gpu_transp,
+  gpu_rgb24, gs_hello, gs_cube and gte_diffuse were run and looked at: the
+  arena lands at `0x08000000`, the render target's orientation and the
+  readback are right, and 4-, 8- and 16-bit textures, the semi-transparency
+  modes, the GTE samples and 24-bit display draw as on the PS1.
+* **Not verified on hardware.** In particular:
+  * the 5-bit truncation and combiner rounding measured in Azahar;
+  * timings: Azahar's tick counter does not follow a real 804 MHz clock,
+    and its GPU time is not measured (the statistics show 0.25 ms always);
+  * `3dslink` argument passing to the tests;
+  * audio: the samples above do not start the SPU.
+
+## A second core for rendering
+
+citro3d keeps one frame in flight. `C3D_FrameBegin` waits for the GPU to
+finish the previous frame, so the game's CPU time overlaps only the GPU's
+execution of the previous frame. All of the renderer's CPU work runs on the
+game's thread:
+
+* packet parsing and vertex building;
+* texture decoding;
+* LoadImage swizzling;
+* readback untiling;
+* citro3d command building.
+
+In Azahar, gpu_balls (16x16 sprites, each with one of 32 CLUTs) measures,
+per frame, CPU time including the sample's own logic:
+
+| Sprites (about) | Draw calls | CPU | Frame rate |
+| ---: | ---: | ---: | ---: |
+| 1 | 4 | 1.7 ms | 60 |
+| 400 | 368 | 9.1 ms | 60 |
+| 760 | 724 | 15.4 ms | 59 |
+| 1140 | 1108 | 21.9 ms | 30 |
+| 1840 | 1807 | 33.5 ms | 20 |
+
+That is about 18 us per sprite, with no decoding, readbacks or forced
+flushes. Most of it is per-primitive work on the game's thread: packet
+parsing, vertex building and one draw call per sprite (point 9 above).
+Azahar's timings are not the hardware's; on a 3DS the proportions should
+hold. A render thread on core 2 would
+help most at these points:
+
+1. **Consuming the ordering table.** `DrawOTag` would hand the primitive list
+   to the thread, and `DrawSync` and `VSync` would wait for it. The game's
+   CPU time would then overlap all of the renderer's.
+   * PS1 semantics already allow this: LoadImage and drawing are
+     asynchronous until DrawSync.
+   * LoadImage would copy its source, or block until the thread has consumed
+     it.
+2. **Texture decoding.** Decoding is the cost that spikes, after CLUT
+   uploads, scene changes and render-to-texture. The thread could decode
+   ahead, but only while it owns the shadow VRAM and the cache, which point 1
+   gives it.
+3. **Readbacks.** A readback would stall only the render thread. StoreImage
+   would still wait for it, as it must on the PS1.
+
+What stands in the way:
+
+* Core 2 is available only on the New 3DS, and only if the Homebrew Launcher
+  grants it (`3ds_os.c` falls back to the application core).
+* The SPU mixer already uses core 2 (the `spu` line of the statistics shows
+  its cost).
+* Any work moved to core 2 has to share it with the mixer.
+
+P3P3DS runs its GE backend on core 2 the same way. Its `probe_cores` measures
+whether core 2 really runs in parallel, which an emulator may not do.

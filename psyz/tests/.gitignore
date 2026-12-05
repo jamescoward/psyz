@@ -11,3 +11,7 @@ psyz_tests_psp
 ztest.args
 ztest.log
 comport.txt
+
+# New 3DS test stuff
+psyz_tests_3ds.3dsx
+psyz_tests_3ds.smdh

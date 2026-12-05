@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: MPL-2.0
+// Host tests for the New 3DS renderer's CPU side (src/3ds/3ds_texcache.c):
+// PICA200 tiling, texel formats, texture page decoding through the CLUT and
+// the invalidation of decoded pages by VRAM writes. The code is plain C, so
+// these run on every target.
+#include <stdlib.h>
+#include <string.h>
+#include "../src/3ds/3ds_texcache.h"
+#include "ztest.h"
+
+static uint32_t rng = 1;
+static uint16_t Rand16(void) {
+    rng = rng * 1664525u + 1013904223u;
+    return (uint16_t)(rng >> 16);
+}
+
+static uint16_t* NewVram(void) {
+    uint16_t* vram = malloc(TC_VRAM_W * TC_VRAM_H * sizeof(uint16_t));
+    rng = 12345;
+    for (int i = 0; vram && i < TC_VRAM_W * TC_VRAM_H; i++) {
+        uint16_t c = Rand16();
+        // plenty of the special values: transparent, STP black, STP colour
+        switch (c & 7) {
+        case 0:
+            c = 0;
+            break;
+        case 1:
+            c = 0x8000;
+            break;
+        }
+        vram[i] = c;
+    }
+    return vram;
+}
+
+// ===== tiling =====
+
+ZTEST(tex3ds, tiled_index_is_morton_in_8x8_tiles) {
+    // memory order inside a tile: x0 y0, x1 y0, x0 y1, x1 y1, x2 y0...
+    zexpect_u32_eq(0, Tc_TiledIndex(0, 0, 8));
+    zexpect_u32_eq(1, Tc_TiledIndex(1, 0, 8));
+    zexpect_u32_eq(2, Tc_TiledIndex(0, 1, 8));
+    zexpect_u32_eq(3, Tc_TiledIndex(1, 1, 8));
+    zexpect_u32_eq(4, Tc_TiledIndex(2, 0, 8));
+    zexpect_u32_eq(63, Tc_TiledIndex(7, 7, 8));
+    // tiles are row-major
+    zexpect_u32_eq(64, Tc_TiledIndex(8, 0, 16));
+    zexpect_u32_eq(128, Tc_TiledIndex(0, 8, 16));
+    zexpect_u32_eq(64 * 128, Tc_TiledIndex(0, 8, 1024));
+}
+
+ZTEST(tex3ds, image_rows_are_stored_bottom_up) {
+    // the top image row is the last memory row
+    zexpect_u32_eq(Tc_TiledIndex(0, 7, 8), Tc_ImageIndex(0, 0, 8, 8));
+    zexpect_u32_eq(0, Tc_ImageIndex(0, 7, 8, 8));
+    zexpect_u32_eq(Tc_TiledIndex(5, 511, 1024), Tc_ImageIndex(5, 0, 1024, 512));
+}
+
+ZTEST(tex3ds, tiled_index_is_a_bijection) {
+    enum { W = 64, H = 32 };
+    static uint8_t seen[W * H];
+    memset(seen, 0, sizeof(seen));
+    for (uint32_t y = 0; y < H; y++) {
+        for (uint32_t x = 0; x < W; x++) {
+            uint32_t i = Tc_ImageIndex(x, y, W, H);
+            zassert_u32_lt(W * H, i);
+            seen[i]++;
+        }
+    }
+    for (int i = 0; i < W * H; i++) {
+        zexpect_u8_eq(1, seen[i]);
+    }
+}
+
+ZTEST(tex3ds, swizzle_round_trip) {
+    enum { W = 1024, H = 64 };
+    uint16_t* src = malloc(W * H * sizeof(uint16_t));
+    uint16_t* tiled = malloc(W * H * sizeof(uint16_t));
+    uint16_t* back = malloc(W * H * sizeof(uint16_t));
+    zassert_ptr_ne(NULL, back);
+    rng = 7;
+    for (int i = 0; i < W * H; i++) {
+        src[i] = Rand16();
+    }
+    Tc_Swizzle16(tiled, src, W, H);
+    zexpect_u16_eq(src[0], tiled[Tc_ImageIndex(0, 0, W, H)]);
+    zexpect_u16_eq(src[3 * W + 9], tiled[Tc_ImageIndex(9, 3, W, H)]);
+    Tc_Unswizzle16(back, tiled, W, H);
+    zexpect_s32_eq(0, memcmp(src, back, W * H * sizeof(uint16_t)));
+
+    uint32_t img[16 * 8], t32[16 * 8];
+    for (int i = 0; i < 16 * 8; i++) {
+        img[i] = (uint32_t)i * 0x01010101u;
+    }
+    Tc_Swizzle32(t32, img, 16, 8);
+    for (int y = 0; y < 8; y++) {
+        for (int x = 0; x < 16; x++) {
+            zexpect_u32_eq(img[y * 16 + x], t32[Tc_ImageIndex(x, y, 16, 8)]);
+        }
+    }
+    free(src);
+    free(tiled);
+    free(back);
+}
+
+// ===== texel formats =====
+
+ZTEST(tex3ds, rgba5551_is_lossless) {
+    for (uint32_t c = 0; c < 0x10000; c++) {
+        zassert_u16_eq(c, Tc_Rgba5551ToPs1(Tc_Ps1ToRgba5551((uint16_t)c)));
+        zassert_u16_eq(c, Tc_Ps1ToRgba5551(Tc_Rgba5551ToPs1((uint16_t)c)));
+    }
+    // red in the top bits, the mask bit in the alpha bit
+    zexpect_u16_eq(0xF800, Tc_Ps1ToRgba5551(0x001F));
+    zexpect_u16_eq(0x07C0, Tc_Ps1ToRgba5551(0x03E0));
+    zexpect_u16_eq(0x003E, Tc_Ps1ToRgba5551(0x7C00));
+    zexpect_u16_eq(0x0001, Tc_Ps1ToRgba5551(0x8000));
+}
+
+ZTEST(tex3ds, texel_alpha_classes) {
+    zexpect_u32_eq(0x00000000, Tc_TexelRgba8(0x0000));
+    zexpect_u32_eq(TC_ALPHA_STP, Tc_TexelRgba8(0x8000)); // STP black is drawn
+    zexpect_u32_eq(0xF8F8F800 | TC_ALPHA_OPAQUE, Tc_TexelRgba8(0x7FFF));
+    zexpect_u32_eq(0xF8000000 | TC_ALPHA_STP, Tc_TexelRgba8(0x801F));
+    // 5-bit 16 widens to 0x80, as on the PS1
+    zexpect_u32_eq(0x00008000 | TC_ALPHA_OPAQUE, Tc_TexelRgba8(16 << 10));
+}
+
+// ===== decoding =====
+
+ZTEST(tex3ds, make_key) {
+    TcKey k = Tc_MakeKey(0x1FF, 0x1234, 0xFFFFFFFF);
+    zexpect_u8_eq(31, k.page);
+    zexpect_u8_eq(2, k.depth); // the reserved depth 3 samples as 15-bit
+    zexpect_u16_eq(0, k.clut); // no CLUT for 15-bit pages
+    zexpect_u32_eq(0xFFFFF, k.twin);
+    k = Tc_MakeKey(0x0085, 0x7FC0, 0);
+    zexpect_u8_eq(5, k.page);
+    zexpect_u8_eq(1, k.depth);
+    zexpect_u16_eq(0x7FC0, k.clut);
+}
+
+// Decodes every block of key and compares each texel with Tc_SampleVram.
+static void ExpectDecodeMatches(const uint16_t* vram, TcKey key) {
+    uint32_t* page = malloc(TC_PAGE_SIZE * TC_PAGE_SIZE * sizeof(uint32_t));
+    zassert_ptr_ne(NULL, page);
+    unsigned classes = 0;
+    for (int by = 0; by < TC_BLOCKS_PER_ROW; by++) {
+        for (int bx = 0; bx < TC_BLOCKS_PER_ROW; bx++) {
+            classes |= Tc_DecodeBlock(vram, &key, bx, by, page);
+        }
+    }
+    unsigned expected_classes = 0;
+    int mismatches = 0;
+    for (int v = 0; v < TC_PAGE_SIZE; v++) {
+        for (int u = 0; u < TC_PAGE_SIZE; u++) {
+            uint16_t c = Tc_SampleVram(vram, &key, u, v);
+            expected_classes |= !c             ? 0
+                                : (c & 0x8000) ? TC_HAS_STP
+                                               : TC_HAS_OPAQUE;
+            uint32_t got =
+                page[Tc_ImageIndex(u, v, TC_PAGE_SIZE, TC_PAGE_SIZE)];
+            if (got != Tc_TexelRgba8(c) && !mismatches++) {
+                zexpect_u32_eq(Tc_TexelRgba8(c), got);
+            }
+        }
+    }
+    zexpect_s32_eq(0, mismatches);
+    zexpect_u32_eq(expected_classes, classes);
+    free(page);
+}
+
+ZTEST(tex3ds, decode_matches_the_ps1_sampler) {
+    uint16_t* vram = NewVram();
+    zassert_ptr_ne(NULL, vram);
+    // tpage: page bits 0-4, depth bits 7-8; clut: x / 16 bits 0-5, y 6-14
+    static const struct {
+        uint16_t tpage, clut;
+        uint32_t twin;
+    } cases[] = {
+        {0x0000 | 0x05, (100 << 6) | 3, 0},       // 4-bit
+        {0x0080 | 0x13, (511 << 6) | 63, 0},      // 8-bit, CLUT wraps
+        {0x0080 | 0x0F, (2 << 6) | 0, 0},         // 8-bit, page wraps
+        {0x0100 | 0x0E, 0, 0},                    // 15-bit, page wraps
+        {0x0000 | 0x10, (7 << 6) | 1, 0x0F << 0}, // 4-bit, window x
+        {0x0080 | 0x02, (9 << 6) | 5,             // 8-bit, window x and y
+         0x1F | (0x07 << 5) | (0x0A << 10) | (0x03 << 15)},
+        {0x0100 | 0x1F, 0, 0x03 | (0x1C << 5) | (0x01 << 10) | (0x14 << 15)},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        ExpectDecodeMatches(
+            vram, Tc_MakeKey(cases[i].tpage, cases[i].clut, cases[i].twin));
+    }
+    free(vram);
+}
+
+ZTEST(tex3ds, key_sources_split_at_the_vram_edge) {
+    TcRect r[4];
+    // 8-bit page 15: x 960, 128 halfwords wide
+    TcKey k = Tc_MakeKey(0x0080 | 0x0F, (5 << 6) | 63, 0);
+    zassert_s32_eq(4, Tc_KeySources(&k, r));
+    zexpect_s32_eq(960, r[0].x);
+    zexpect_s32_eq(64, r[0].w);
+    zexpect_s32_eq(0, r[1].x);
+    zexpect_s32_eq(64, r[1].w);
+    zexpect_s32_eq(256, r[1].h);
+    // the CLUT: 256 entries from x 1008
+    zexpect_s32_eq(1008, r[2].x);
+    zexpect_s32_eq(16, r[2].w);
+    zexpect_s32_eq(5, r[2].y);
+    zexpect_s32_eq(1, r[2].h);
+    zexpect_s32_eq(240, r[3].w);
+    // 4-bit page 0 at y 256: one page rect, one CLUT rect
+    k = Tc_MakeKey(0x10, 0, 0);
+    zassert_s32_eq(2, Tc_KeySources(&k, r));
+    zexpect_s32_eq(256, r[0].y);
+    zexpect_s32_eq(64, r[0].w);
+    zexpect_s32_eq(16, r[1].w);
+}
+
+// ===== cache =====
+
+static uint32_t* scratch_page;
+static TcCache cache;
+
+// every slot shares one surface: these tests look at the bookkeeping only
+static void InitCache(void) {
+    uint32_t* pixels[TC_SLOTS];
+    if (!scratch_page) {
+        scratch_page = malloc(TC_PAGE_SIZE * TC_PAGE_SIZE * sizeof(uint32_t));
+    }
+    for (int i = 0; i < TC_SLOTS; i++) {
+        pixels[i] = scratch_page;
+    }
+    Tc_Init(&cache, pixels, TC_SLOTS);
+    Tc_BeginFrame(&cache, 1);
+}
+
+ZTEST(tex3ds, cache_hits_and_decodes_lazily) {
+    uint16_t* vram = NewVram();
+    InitCache();
+    TcKey k = Tc_MakeKey(0x0080 | 0x03, (480 << 6) | 2, 0);
+    int slot = Tc_Lookup(&cache, &k);
+    zassert_s32_ne(TC_NO_SLOT, slot);
+    zexpect_u32_eq(1, cache.stats.misses);
+    zexpect_s32_eq(1, Tc_Prepare(&cache, slot, vram, 0, 0, 31, 31));
+    zexpect_s32_eq(0, Tc_Prepare(&cache, slot, vram, 4, 4, 20, 20));
+    zexpect_s32_eq(slot, Tc_Lookup(&cache, &k));
+    zexpect_u32_eq(1, cache.stats.hits);
+    zexpect_s32_eq(63, Tc_Prepare(&cache, slot, vram, 0, 0, 255, 255));
+    zexpect_u32_eq(64, cache.stats.blocks_decoded);
+    // another CLUT is another texture
+    TcKey k2 = Tc_MakeKey(0x0080 | 0x03, (481 << 6) | 2, 0);
+    zexpect_s32_ne(slot, Tc_Lookup(&cache, &k2));
+    free(vram);
+}
+
+ZTEST(tex3ds, writes_invalidate_what_they_touch) {
+    uint16_t* vram = NewVram();
+    InitCache();
+    // 4-bit page 1 (x 64-127, y 0-255), CLUT at (32, 300)
+    TcKey k = Tc_MakeKey(0x01, (300 << 6) | 2, 0);
+    int slot = Tc_Lookup(&cache, &k);
+    Tc_Prepare(&cache, slot, vram, 0, 0, 255, 255);
+    Tc_BeginFrame(&cache, 2);
+
+    // elsewhere: still a hit
+    Tc_NoteWrite(&cache, 512, 0, 64, 64);
+    Tc_NoteWrite(&cache, 0, 320, 64, 1);
+    zexpect_s32_eq(slot, Tc_Lookup(&cache, &k));
+    zexpect_u32_eq(0, cache.stats.invalidations);
+
+    // into the page: decoded again, in place since no draw of this frame
+    // samples it
+    Tc_NoteWrite(&cache, 100, 200, 4, 4);
+    zexpect_s32_eq(slot, Tc_Lookup(&cache, &k));
+    zexpect_u32_eq(1, cache.stats.invalidations);
+    zexpect_u32_eq(0, (uint32_t)cache.slots[slot].decoded);
+    Tc_Prepare(&cache, slot, vram, 0, 0, 255, 255);
+
+    // into the CLUT row
+    Tc_BeginFrame(&cache, 3);
+    Tc_NoteWrite(&cache, 40, 300, 1, 1);
+    zexpect_s32_eq(slot, Tc_Lookup(&cache, &k));
+    zexpect_u32_eq(2, cache.stats.invalidations);
+    free(vram);
+}
+
+ZTEST(tex3ds, stale_pages_sampled_this_frame_move) {
+    uint16_t* vram = NewVram();
+    InitCache();
+    TcKey k = Tc_MakeKey(0x100 | 0x04, 0, 0);
+    int slot = Tc_Lookup(&cache, &k);
+    Tc_Prepare(&cache, slot, vram, 0, 0, 255, 255);
+    // a draw of this frame samples the slot, then the page changes: the
+    // decoded texels must stay for that draw
+    Tc_NoteWrite(&cache, 256, 0, 8, 8);
+    int moved = Tc_Lookup(&cache, &k);
+    zassert_s32_ne(TC_NO_SLOT, moved);
+    zexpect_s32_ne(slot, moved);
+    zexpect_s32_eq(0, cache.slots[slot].valid);
+    zexpect_s32_eq(1, cache.slots[moved].valid);
+    zexpect_s32_eq(moved, Tc_Lookup(&cache, &k));
+    free(vram);
+}
+
+ZTEST(tex3ds, busy_cache_asks_for_a_new_frame) {
+    uint16_t* vram = NewVram();
+    InitCache();
+    for (int i = 0; i < TC_SLOTS; i++) {
+        TcKey k = Tc_MakeKey(0x80 | 0x01, (uint16_t)(i << 6), 0);
+        int slot = Tc_Lookup(&cache, &k);
+        zassert_s32_ne(TC_NO_SLOT, slot);
+        Tc_Prepare(&cache, slot, vram, 0, 0, 0, 0);
+    }
+    TcKey extra = Tc_MakeKey(0x80 | 0x01, (uint16_t)(400 << 6), 0);
+    zexpect_s32_eq(TC_NO_SLOT, Tc_Lookup(&cache, &extra));
+    // once the GPU finished the frame, the least recently used slot goes
+    Tc_BeginFrame(&cache, 2);
+    int slot = Tc_Lookup(&cache, &extra);
+    zexpect_s32_eq(0, slot);
+    zexpect_u32_eq(1, cache.stats.evictions);
+    free(vram);
+}
+
+ZTEST(tex3ds, for_each_vblock_clips) {
+    int count = 0;
+    // counted through Tc_NoteWrite: every touched block gets the new version
+    InitCache();
+    Tc_NoteWrite(&cache, -10, -10, 20, 20);    // block 0 only
+    Tc_NoteWrite(&cache, 1020, 508, 100, 100); // the last block only
+    for (int i = 0; i < TC_VBLOCKS; i++) {
+        count += cache.block_version[i] != 0;
+    }
+    zexpect_s32_eq(2, count);
+    zexpect_u32_eq(1, cache.block_version[0]);
+    zexpect_u32_eq(2, cache.block_version[TC_VBLOCKS - 1]);
+    Tc_NoteWrite(&cache, TC_VBLOCK - 1, TC_VBLOCK - 1, 2, 2); // four blocks
+    zexpect_u32_eq(3, cache.block_version[0]);
+    zexpect_u32_eq(3, cache.block_version[1]);
+    zexpect_u32_eq(3, cache.block_version[TC_VBLOCKS_X]);
+    zexpect_u32_eq(3, cache.block_version[TC_VBLOCKS_X + 1]);
+}

@@ -65,6 +65,9 @@ static void zt_heap_free(void* ptr);
 #else
 #include <unistd.h>
 #endif
+#if defined(__3DS__)
+#include <sys/stat.h>
+#endif
 #endif
 
 #if defined(__GNUC__) && !defined(__clang__)
@@ -2324,6 +2327,19 @@ int ztest_main(int argc, char** argv) {
     zt_run_ctors();
     if (zt_ps1_redux()) {
         ztest_add_tag("pcsx-redux");
+    }
+#endif
+#if defined(__3DS__)
+    // A .3dsx carries its expected images in its romfs; written files go to
+    // the working directory on the SD card.
+    if (!zt_roots_set) {
+        FILE* f = fopen("romfs:/ztest.romfs", "rb");
+        if (f) {
+            fclose(f);
+            ztest_set_read_root("romfs:/");
+            // actual images go to expected/ in the working directory
+            mkdir("expected", 0777);
+        }
     }
 #endif
 #if defined(__PSP__)
