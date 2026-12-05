@@ -26,6 +26,7 @@ endif()
 option(GTE_USE_HW_SQRT "Use hardware-accelerated sqrt (C math library)" OFF)
 option(PSYZ_ARENA_TAG "Keep the PS1 24-bit primitive tag, relative to a 16 MiB aligned arena" OFF)
 set(PSYZ_ARENA_SIZE "0x200000" CACHE STRING "Arena size in bytes when PSYZ_ARENA_TAG is ON")
+option(PSYZ_SDK_REVERB_PRESETS "Build in libspu's reverb presets; when OFF the program passes them (Psyz_SpuSetReverbPresets)" ON)
 
 set(PSYZ_SOURCES
     src/platform/psyz.c
@@ -43,10 +44,9 @@ set(PSYZ_SOURCES
     ../decomp/src/libgpu/prim.c
     ../decomp/src/libgpu/tmd.c
     ../decomp/src/libgte/geo_03.c
-    ../decomp/src/libgte/msc02.c
-    ../decomp/src/libgte/sqrtbl.c
     ../decomp/src/libgte/ratan.c
     src/psyz/libgte.c
+    src/psyz/gte_tables.c
     src/psyz/libgs.c
     ../decomp/src/libgs/gs_002.c
     ../decomp/src/libgs/gs_003.c
@@ -344,6 +344,9 @@ target_compile_definitions(psyz PUBLIC __psyz)
 target_compile_definitions(psyz PRIVATE _FILE_OFFSET_BITS=64)
 if(PSYZ_ARENA_TAG)
     target_compile_definitions(psyz PUBLIC PSYZ_ARENA_TAG PSYZ_ARENA_SIZE=${PSYZ_ARENA_SIZE})
+endif()
+if(NOT PSYZ_SDK_REVERB_PRESETS)
+    target_compile_definitions(psyz PRIVATE PSYZ_NO_SDK_REVERB_PRESETS)
 endif()
 if(EMSCRIPTEN)
     target_compile_definitions(psyz PUBLIC PLATFORM_WEB=1)

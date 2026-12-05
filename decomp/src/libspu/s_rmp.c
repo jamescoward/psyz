@@ -1,5 +1,11 @@
 #include "libspu_private.h"
 
+#ifdef PSYZ_NO_SDK_REVERB_PRESETS
+// Left for the program to fill (Psyz_SpuSetReverbPresets).
+s32 _spu_rev_startaddr[10];
+s32 _spu_rev_workareasize[10];
+struct rev_param_entry _spu_rev_param[10];
+#else
 s32 _spu_rev_startaddr[] = {
     0xFFFE, 0xFB28, 0xFC18, 0xF6F8, 0xF204,
     0xEA44, 0xE128, 0xCFF8, 0xCFF8, 0xF880,
@@ -50,3 +56,4 @@ struct rev_param_entry _spu_rev_param[] = {
      0x026A, 0x01D6, 0x011E, 0x012D, 0x00B1, 0x011F, 0x0059, 0x01A0, 0x00E3,
      0x0058, 0x0040, 0x0028, 0x0014, 0x8000, 0x8000},
 };
+#endif
