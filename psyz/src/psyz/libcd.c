@@ -1264,6 +1264,10 @@ int CdRead(int sectors, u_long* buf, int mode) {
     return 1;
 }
 
+// CdRead finishes before it returns, so there is no read left to cancel:
+// what remains is the SDK's pause of the drive.
+void CdReadBreak(void) { CdControlF(CdlPause, NULL); }
+
 int CdReadSync(int mode, u_char* result) {
     (void)mode;
     if (result) {
