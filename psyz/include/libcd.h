@@ -513,6 +513,13 @@ int CdRead(int sectors, u_long* buf, int mode);
 int CdReadSync(int mode, u_char* result);
 
 /**
+ * @brief Cancel a read started by CdRead
+ *
+ * Stops the read in progress and pauses the drive.
+ */
+void CdReadBreak(void);
+
+/**
  * @brief Set read callback function
  *
  * Sets the callback function to be called when read completes.

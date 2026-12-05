@@ -634,6 +634,18 @@ ZTEST(libcd, data_read_uses_the_read_callback) {
     Psyz_CdSetReadCB(NULL);
 }
 
+ZTEST(libcd, read_break_stops_the_data_read) {
+    load_cue_data(4);
+    start_read_at(1);
+    zassert_s32_eq(CdlDataReady, CdReady(1, NULL));
+
+    CdReadBreak();
+    zprintf("no sector is ready once the read is cancelled\n");
+    zexpect_s32_eq(CdlNoIntr, CdReady(1, NULL));
+
+    CdControlB(CdlStop, NULL, NULL);
+}
+
 ZTEST(libcd, readn_in_rt_mode_leaves_the_data_path_idle) {
     u_char mode = CdlModeRT;
     load_cue_data(4);
