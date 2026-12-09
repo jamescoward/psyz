@@ -804,6 +804,16 @@ static int read_raw_sector(int sector, u_char* out) {
     return result;
 }
 
+// A whole 2352-byte sector for the data path: from the program's read callback
+// when it set one, otherwise from the CUE's track holding the sector.
+static int read_data_sector(int sector, u_char* out) {
+    if (disk_read_cb) {
+        struct PsyzCdRead read = {(unsigned int)sector, SECTOR_SIZE, out};
+        return disk_read_cb(&read) < 0 ? -1 : 0;
+    }
+    return read_raw_sector(sector, out);
+}
+
 static int need_cdda_rewind = 1;
 // play on CDDA mode only (not XA)
 static void psyz_play() {
@@ -975,12 +985,7 @@ int CD_ready(int mode, u_char* result) {
     if (!data_read_active)
         return CdlNoIntr;
     if (!data_sector_valid) {
-        if (disk_read_cb) {
-            struct PsyzCdRead read = {
-                (unsigned int)data_sector_number, SECTOR_SIZE, data_sector};
-            if (disk_read_cb(&read) < 0)
-                return CdlDiskError;
-        } else if (read_raw_sector(data_sector_number, data_sector) < 0) {
+        if (read_data_sector(data_sector_number, data_sector) < 0) {
             return CdlDiskError;
         }
         data_sector_valid = 1;
@@ -1212,11 +1217,12 @@ int CdReading() {
 void ExecCd() { NOT_IMPLEMENTED; }
 
 int CdRead(int sectors, u_long* buf, int mode) {
-    if (sectors <= 0 || open_track_at_cd_pos() != 0) {
+    int sector_size;
+    int sector;
+    int i;
+    if (sectors <= 0) {
         return 0;
     }
-
-    int sector_size;
     switch (mode & (CdlModeSize0 | CdlModeSize1)) {
     case 0:
         // Normal sector user data
@@ -1232,17 +1238,16 @@ int CdRead(int sectors, u_long* buf, int mode) {
         break;
     }
 
-    long sector = CdPosToInt(&CD_pos);
-    Psyz_AudioLock();
-    for (int i = 0; i < sectors; i++) {
-        if (fseek(track_file, (sector + i) * SECTOR_SIZE, SEEK_SET) != 0) {
-            break;
-        }
+    // Sectors come from the read callback or the CUE's tracks, as CdReady's
+    // do, so a track that doesn't start at the beginning of its file is read
+    // from the right place.
+    sector = CdPosToInt(&CD_pos);
+    for (i = 0; i < sectors; i++) {
         unsigned char sector_raw[SECTOR_SIZE];
-        if (fread(sector_raw, 1, SECTOR_SIZE, track_file) != SECTOR_SIZE) {
-            break;
-        }
         int user_offset;
+        if (read_data_sector(sector + i, sector_raw) < 0) {
+            return 0;
+        }
         switch (mode & (CdlModeSize0 | CdlModeSize1)) {
         case 0:
             // Skip Mode 1 or 2 header
@@ -1260,7 +1265,6 @@ int CdRead(int sectors, u_long* buf, int mode) {
         memcpy((char*)buf + i * sector_size, sector_raw + user_offset,
                sector_size);
     }
-    Psyz_AudioUnlock();
     return 1;
 }
 
