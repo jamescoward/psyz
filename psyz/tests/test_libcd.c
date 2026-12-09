@@ -634,6 +634,63 @@ ZTEST(libcd, data_read_uses_the_read_callback) {
     Psyz_CdSetReadCB(NULL);
 }
 
+ZTEST(libcd, cd_read_copies_the_user_data) {
+    unsigned char expected[SECTOR_SIZE];
+    u_char* buf;
+    CdlLOC loc;
+    int i;
+    load_cue_data(4);
+    buf = test_calloc(3, 2340);
+
+    CdIntToPos(1, &loc);
+    CdControlB(CdlSetloc, (u_char*)&loc, NULL);
+    zassert_s32_eq(1, CdRead(2, (u_long*)buf, CdlModeSpeed));
+    for (i = 0; i < 2; i++) {
+        build_data_sector(expected, 1 + i);
+        // byte 15 isn't 2, so the header is taken for Mode 1's 16 bytes
+        zprintf("2048 bytes of sector %d\n", 1 + i);
+        zexpect_u8array_eq(expected + 16, buf + i * 2048, 2048);
+    }
+
+    zprintf("CdlModeSize1 keeps everything after the sync bytes\n");
+    zassert_s32_eq(1, CdRead(1, (u_long*)buf, CdlModeSize1));
+    build_data_sector(expected, 1);
+    zexpect_u8array_eq(expected + 12, buf, 2340);
+
+    zprintf("a read past the end of the disc fails\n");
+    CdIntToPos(3, &loc);
+    CdControlB(CdlSetloc, (u_char*)&loc, NULL);
+    zexpect_s32_eq(0, CdRead(2, (u_long*)buf, CdlModeSpeed));
+    zexpect_s32_eq(0, CdRead(0, (u_long*)buf, CdlModeSpeed));
+}
+
+ZTEST(libcd, cd_read_uses_the_read_callback) {
+    u_char* buf;
+    CdlLOC loc;
+    int i;
+    g_read_cb_calls = 0;
+    g_read_cb_fails = 0;
+    Psyz_CdSetReadCB(fake_read_cb);
+    buf = test_calloc(2, 2048);
+
+    CdIntToPos(5, &loc);
+    CdControlB(CdlSetloc, (u_char*)&loc, NULL);
+    zassert_s32_eq(1, CdRead(2, (u_long*)buf, CdlModeSpeed));
+    zexpect_s32_eq(2, g_read_cb_calls);
+    zexpect_u32_eq(6u, g_read_cb_last_sector);
+    zexpect_u32_eq(SECTOR_SIZE, g_read_cb_last_size);
+    // fake_read_cb's sector 5 has 0xC0 + 15 + 5 at byte 15: not 2, so the
+    // header is taken for Mode 1's 16 bytes
+    for (i = 0; i < 2048; i++) {
+        zexpect_u8_eq((u_char)(0xC0 + 16 + i + 5), buf[i]);
+        zexpect_u8_eq((u_char)(0xC0 + 16 + i + 6), buf[2048 + i]);
+    }
+
+    g_read_cb_fails = 1;
+    zexpect_s32_eq(0, CdRead(1, (u_long*)buf, CdlModeSpeed));
+    Psyz_CdSetReadCB(NULL);
+}
+
 ZTEST(libcd, read_break_stops_the_data_read) {
     load_cue_data(4);
     start_read_at(1);
