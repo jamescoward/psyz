@@ -59,7 +59,10 @@ size_t Psyz_CdPullSamples(short* out, size_t numFrames);
 /**
  * @brief Set callback invoked when a disk read is triggered
  *
- * If cb is NULL or returns a negative value, PSY-Z falls back to CD emulation.
+ * Every data sector CdRead and CdReady read comes from the callback, one whole
+ * 2352-byte sector at a time, so a program can give PSY-Z a disc image it
+ * reads itself. A negative return is a read error. If cb is NULL, sectors come
+ * from the CUE set with Psyz_CdSetDiskPath.
  *
  * @param cb Disk read callback, or NULL to clear
  */

@@ -222,6 +222,46 @@ ZTEST(arena, host_range_is_never_an_offset) {
     Psyz_ArenaSetHostRange(0, 0);
     Psyz_ArenaRewind(used);
 }
+
+ZTEST(arena, alloc_range) {
+    size_t saved, lo, hi;
+    uintptr_t a, b;
+
+    Psyz_ArenaAlloc(8); // make sure the arena exists
+    // a range past everything the other tests and the library allocated
+    saved = Psyz_ArenaUsed();
+    lo = (saved + 0x1FF) & ~(size_t)0xFF;
+    hi = lo + 0x40;
+    zexpect_s32_eq(-1, Psyz_ArenaSetAllocRange(hi, lo));
+    zexpect_s32_eq(-1, Psyz_ArenaSetAllocRange(lo + 4, hi));
+    zexpect_s32_eq(-1, Psyz_ArenaSetAllocRange(lo, PSYZ_ARENA_SIZE + 8));
+    zassert_s32_eq(0, Psyz_ArenaSetAllocRange(lo, hi));
+    zexpect_u32_eq((u32)lo, (u32)Psyz_ArenaUsed());
+
+    a = Off(Psyz_ArenaAlloc(0x20));
+    b = Off(Psyz_ArenaAlloc(0x18));
+    zexpect_u32_eq((u32)lo, (u32)a);
+    zexpect_u32_eq((u32)(lo + 0x20), (u32)b);
+
+    // the range is full: one more byte faults
+    Psyz_ArenaSetFaultHandler(CountFault);
+    faults = 0;
+    zexpect_ptr_eq(NULL, Psyz_ArenaAlloc(9));
+    zexpect_s32_eq(1, faults);
+    Psyz_ArenaSetFaultHandler(NULL);
+
+    // rewinding stays inside the range
+    Psyz_ArenaRewind(lo + 0x20);
+    zexpect_u32_eq((u32)(lo + 0x20), (u32)Psyz_ArenaUsed());
+    Psyz_ArenaRewind(0);
+    zexpect_u32_eq((u32)(lo + 0x20), (u32)Psyz_ArenaUsed());
+
+    // back to the whole arena, where the other tests allocate
+    zassert_s32_eq(0, Psyz_ArenaSetAllocRange(0, PSYZ_ARENA_SIZE));
+    zexpect_u32_eq((u32)(lo + 0x20), (u32)Psyz_ArenaUsed());
+    Psyz_ArenaRewind(saved);
+    zexpect_u32_eq((u32)saved, (u32)Psyz_ArenaUsed());
+}
 #endif
 
 // PS1 sizes and offsets from the PSY-Q headers, which FF8's own primitive
