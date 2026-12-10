@@ -51,13 +51,27 @@ extern uintptr_t psyz_arena_base;
 int Psyz_ArenaInit(void* mem, size_t size);
 
 /**
- * Allocate zeroed, 8-byte aligned memory from the arena. Creates the arena on
- * first use. Aborts if the arena is full: there is no fallback, because a
- * buffer outside it could not be linked by a tag.
+ * Make Psyz_ArenaAlloc take memory only from the arena offsets [lo, hi), for
+ * a caller that keeps data of its own at fixed places in the arena (a PS1
+ * game whose RAM the arena is). `lo` must be a multiple of 8 and `hi` at most
+ * the arena size. Allocations already made stay where they are; the next one
+ * starts at `lo` unless the current position is already inside the range.
+ * Psyz_ArenaInit resets the range to the whole arena. Returns 0 on success,
+ * -1 if there is no arena yet or the range doesn't fit.
+ */
+int Psyz_ArenaSetAllocRange(size_t lo, size_t hi);
+
+/**
+ * Allocate zeroed, 8-byte aligned memory from the arena's allocation range.
+ * Creates the arena on first use. Aborts if the range is full: there is no
+ * fallback, because a buffer outside the arena could not be linked by a tag.
  */
 void* Psyz_ArenaAlloc(size_t size);
 
-/** Bytes allocated so far; pass the value to Psyz_ArenaRewind to free. */
+/**
+ * The arena offset the next allocation starts from: the bytes allocated so
+ * far when the range starts at 0. Pass it to Psyz_ArenaRewind to free.
+ */
 size_t Psyz_ArenaUsed(void);
 
 /** Free everything allocated after Psyz_ArenaUsed returned `used`. */

@@ -28,6 +28,20 @@ extern "C" {
 void Psyz_SpuInit(void);
 
 /**
+ * @brief Give libspu its reverb presets
+ *
+ * For a build with PSYZ_SDK_REVERB_PRESETS off, where libspu has no copy of
+ * the SDK's presets: the program passes them, typically from the game's own
+ * copy of libspu, before SpuInit.
+ *
+ * @param param the ten modes' register settings, as libspu's _spu_rev_param
+ *              (68 bytes each)
+ * @param startaddr the ten modes' work area starts, in 8-byte units, as
+ *                  libspu's _spu_rev_startaddr
+ */
+void Psyz_SpuSetReverbPresets(const void* param, const int32_t* startaddr);
+
+/**
  * @brief Reset SPU state
  *
  * @param hot When non-zero, RAM contents are preserved across the reset

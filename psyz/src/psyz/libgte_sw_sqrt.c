@@ -3,7 +3,7 @@
 #include <psyz/log.h>
 #include "../internal.h"
 
-extern short SQRT[192];
+#include "gte_tables.h"
 
 // https://github.com/OpenDriver2/PsyCross/blob/093501/src/gte/PsyX_GTE.cpp#L51
 // modified fast version to handle negative values, borrowed from PsyX GTE impl
@@ -56,6 +56,7 @@ long SquareRoot0_impl(long a) {
     }
 
     normalized -= 0x40;
+    GTE_TABLES();
     if (normalized < 0 || normalized >= LEN(SQRT)) {
         WARNF("SquareRoot0(%d) out of bounds", (int)a);
         normalized = ((normalized % 192) + 192) % 192;
@@ -92,6 +93,7 @@ long SquareRoot12_impl(long a) {
     }
 
     normalized -= 0x40;
+    GTE_TABLES();
     if (normalized < 0 || normalized >= LEN(SQRT)) {
         WARNF("SquareRoot12(%d) out of bounds", (int)a);
         normalized = ((normalized % 192) + 192) % 192;

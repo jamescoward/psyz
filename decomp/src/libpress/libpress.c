@@ -11,6 +11,28 @@ static u32 mdec_iq[] = {
     0x1D222222, 0x1B1B1D1D, 0x20201D1D, 0x26252222, 0x22232325, 0x28262623,
     0x30302828, 0x38382E2E, 0x5345453A};
 
+#ifdef __psyz
+#include <math.h>
+
+// PSY-Z makes the MDEC's IDCT matrix from what it is, instead of keeping a copy
+// of the SDK's data: the command word, then row k of the 8x8 DCT, cos((2n+1)k
+// pi/16) (times 1/sqrt 2 for row 0) in 1.15 fixed point, rounded down.
+static u32 mdec_coef[33];
+static void make_mdec_coef(void) {
+    s16* c = (s16*)&mdec_coef[1];
+    int k, n;
+    if (mdec_coef[0]) {
+        return;
+    }
+    for (k = 0; k < 8; k++) {
+        for (n = 0; n < 8; n++) {
+            double v = 32768.0 * cos((2 * n + 1) * k * (3.14159265358979323846 / 16.0));
+            c[k * 8 + n] = (s16)floor(k ? v : v * 0.70710678118654752440);
+        }
+    }
+    mdec_coef[0] = 0x60000000;
+}
+#else
 static u32 mdec_coef[] = {
     0x60000000, 0x5A825A82, 0x5A825A82, 0x5A825A82, 0x5A825A82, 0x6A6D7D8A,
     0x18F8471C, 0xB8E3E707, 0x82759592, 0x30FB7641, 0x89BECF04, 0xCF0489BE,
@@ -18,6 +40,8 @@ static u32 mdec_coef[] = {
     0x5A82A57D, 0xA57D5A82, 0x5A82A57D, 0x8275471C, 0x6A6D18F8, 0xE7079592,
     0xB8E37D8A, 0x89BE30FB, 0xCF047641, 0x7641CF04, 0x30FB89BE, 0xB8E318F8,
     0x82756A6D, 0x95927D8A, 0xE707471C};
+#define make_mdec_coef()
+#endif
 
 #ifndef __psyz
 static u32 D_800BF848[] = {0x150E7350, 0x0040AE9C};
@@ -68,6 +92,7 @@ void DecDCTReset(int mode) {
 DECDCTENV* DecDCTGetEnv(DECDCTENV* env) {
     int i;
     u32 *dst, *src;
+    make_mdec_coef();
     dst = (u32*)env->iq_y;
     src = &mdec_iq[1];
     for (i = 15; i != -1; i--)
@@ -85,6 +110,7 @@ DECDCTENV* DecDCTGetEnv(DECDCTENV* env) {
 DECDCTENV* DecDCTPutEnv(DECDCTENV* env) {
     int i;
     u32 *dst1, *src1, *dst2, *src2;
+    make_mdec_coef();
     dst1 = &mdec_iq[1];
     src1 = (u32*)env->iq_y;
     for (i = 15; i != -1; i--)
@@ -134,6 +160,7 @@ int DecDCTinCallback(void (*cb)()) { return DMACallback(0, cb); }
 int DecDCToutCallback(void (*cb)()) { return DMACallback(1, cb); }
 #endif
 void MDEC_reset(int mode) {
+    make_mdec_coef();
     switch (mode) {
     case 0:
         MDEC_CONTROL(0x80000000);

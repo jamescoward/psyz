@@ -9,6 +9,8 @@
 uintptr_t psyz_arena_base = 0;
 static size_t arena_size = 0;
 static size_t arena_used = 0;
+static size_t alloc_lo = 0;
+static size_t alloc_hi = 0;
 #ifndef NDEBUG
 // host memory below 16 MiB that would read as an arena offset
 static uintptr_t host_lo, host_hi;
@@ -72,6 +74,20 @@ int Psyz_ArenaInit(void* mem, size_t size) {
     psyz_arena_base = base;
     arena_size = size;
     arena_used = 0;
+    alloc_lo = 0;
+    alloc_hi = size;
+    return 0;
+}
+
+int Psyz_ArenaSetAllocRange(size_t lo, size_t hi) {
+    if (!psyz_arena_base || lo > hi || hi > arena_size || (lo & 7)) {
+        return -1;
+    }
+    alloc_lo = lo;
+    alloc_hi = hi;
+    if (arena_used < lo || arena_used > hi) {
+        arena_used = lo;
+    }
     return 0;
 }
 
@@ -101,7 +117,7 @@ void* Psyz_ArenaAlloc(size_t size) {
     start = (arena_used + 7) & ~(size_t)7;
     // skip the offsets that a pointer into the host range also reads as
     start = SkipHostRange(start, size);
-    if (size > arena_size || start > arena_size - size) {
+    if (size > alloc_hi || start > alloc_hi - size) {
         fault("arena full", size);
         return NULL;
     }
@@ -113,7 +129,7 @@ void* Psyz_ArenaAlloc(size_t size) {
 size_t Psyz_ArenaUsed(void) { return arena_used; }
 
 void Psyz_ArenaRewind(size_t used) {
-    if (used <= arena_used) {
+    if (used >= alloc_lo && used <= arena_used) {
         arena_used = used;
     }
 }
