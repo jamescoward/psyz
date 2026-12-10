@@ -444,9 +444,16 @@ static int psyz_reset(int _) {
     GPU_SyncIfPending();
     return GPU_V0;
 }
+// GPUSTAT. Bits 0-10 are the last texpage (E1) command's. The GPU is always
+// ready (bits 26 to 28), as PsyZ completes every command at once. Bit 31,
+// which GetODE returns, flips every vblank as the interlaced field does:
+// programs wait for it to change to start a frame on a field.
 static u_long psyz_status(void) {
-    NOT_IMPLEMENTED;
-    return 0;
+    u_long status = (GPU_STATUS & 0x7FF) | 0x1C000000;
+    if (Psyz_VideoVSync(-1) & 1) {
+        status |= 0x80000000;
+    }
+    return status;
 }
 static int psyz_sync(int mode) {
     // see decomp/src/libgpu/sys.c

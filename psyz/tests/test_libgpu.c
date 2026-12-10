@@ -2016,3 +2016,15 @@ ZTEST(gpu, vsync_callbacks_run_in_channel_order) {
     zexpect_s32_eq(3, vsync_order[1]);
     zexpect_s32_eq(7, vsync_order[2]);
 }
+
+// GetODE gives the field the GPU draws, which changes at least every vblank:
+// programs wait for it to change.
+ZTEST(gpu, get_ode_changes) {
+    int first = GetODE();
+    int changed = 0;
+    for (int i = 0; i < 4 && !changed; i++) {
+        VSync(0);
+        changed = GetODE() != first;
+    }
+    zexpect_s32_eq(1, changed);
+}
