@@ -285,3 +285,17 @@ ZTEST(libetc, scratchpad_words) {
     zexpect_u32_eq(0x12345678, base[1]);
     zexpect_u32_eq(0x9ABCDEF0, base[255]);
 }
+
+// libpad's state from the port's frame: a connected controller without
+// actuators, or nothing.
+ZTEST(pad, get_state_follows_the_frame) {
+    char frame[PSYZ_PAD_BUF_LEN];
+    memset(frame, 0xFF, sizeof(frame));
+    frame[0] = 0x00;
+    frame[1] = 0x41;
+    Psyz_PadsSet(0, frame, sizeof(frame));
+    zexpect_s32_eq(2, PadGetState(0x00)); // PadStateFindCTP1
+    frame[0] = (char)0xFF;
+    Psyz_PadsSet(0, frame, sizeof(frame));
+    zexpect_s32_eq(0, PadGetState(0x00)); // PadStateDiscon
+}

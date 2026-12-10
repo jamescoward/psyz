@@ -69,10 +69,17 @@ void StartTAP(void) {
     StartPAD();
 }
 
+// libpad's PadGetState results (libetc.h lists them)
+#define PadStateDiscon 0
+#define PadStateFindCTP1 2
+
+// From the port's last frame: PsyZ's controllers have no actuators, so a
+// connected one is PadStateFindCTP1, the state of a pad without vibration.
+// Multi tap slots (the low bits of port) are not told apart.
 int PadGetState(int port) {
-    // from PSY-Q 4.2
-    NOT_IMPLEMENTED;
-    return 0;
+    char frame[2];
+    Psyz_PadsGet((port >> 4) & 1, frame, sizeof(frame));
+    return (unsigned char)frame[0] == 0 ? PadStateFindCTP1 : PadStateDiscon;
 }
 
 void PadSetAct(int port, u_char* data, int len) {

@@ -6,6 +6,7 @@
 #include <psyz.h>
 #include <kernel.h>
 #include <libapi.h>
+#include <libetc.h>
 #include <libspu.h>
 
 #include "ztest.h"
@@ -669,6 +670,35 @@ ZTEST(spu_emu, BulkUploadViaFifoMatchesDirectMemWrite) {
     Psyz_SpuMemRead(0x20000, b, sizeof(b));
     zexpect_u8array_eq(b, a, sizeof(a));
     zexpect_u8array_eq(payload, a, sizeof(payload));
+}
+
+// A transfer callback runs when the transfer ends, after SpuWrite returns, as
+// the DMA interrupt calls it on the PS1. Programs wait for it in a loop.
+static volatile int transfer_callbacks;
+static volatile int transfer_callback_saw_write_return;
+static volatile int write_returned;
+static void count_transfer_callback(void) {
+    transfer_callback_saw_write_return = write_returned;
+    transfer_callbacks++;
+}
+
+ZTEST(spu_malloc, WriteCallsTransferCallback) {
+    static unsigned char buf[0x40];
+    int vblanks = 60;
+    transfer_callbacks = 0;
+    transfer_callback_saw_write_return = 0;
+    write_returned = 0;
+    SpuSetTransferMode(SPU_TRANSFER_BY_DMA);
+    SpuSetTransferStartAddr(0x1010);
+    SpuSetTransferCallback(count_transfer_callback);
+    zexpect_s32_eq(sizeof(buf), (s32)SpuWrite(buf, sizeof(buf)));
+    write_returned = 1;
+    while (!transfer_callbacks && vblanks-- > 0) {
+        VSync(0);
+    }
+    SpuSetTransferCallback(NULL);
+    zexpect_s32_eq(1, transfer_callbacks);
+    zexpect_s32_eq(1, transfer_callback_saw_write_return);
 }
 
 ZTEST(spu, MemWriteAndReadByteForByte) {

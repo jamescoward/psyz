@@ -182,10 +182,27 @@ INCLUDE_ASM("asm/nonmatchings/libspu/spu", _spu_Fr_);
 
 #ifdef __psyz
 void Psyz_KernelRaise(unsigned int desc, unsigned int spec);
-void _spu_DmaDone(void) {
-    if (!_spu_transferCallback) {
-        Psyz_KernelRaise(HwSPU, EvSpCOMP);
+void Psyz_KernelPost(void (*fn)(void));
+// The end of a transfer, from the interrupt thread as the DMA's interrupt is
+// on the PS1 (_spu_FiDMA): the transfer callback if one is set when it runs,
+// otherwise the event.
+static void DmaInterrupt(void) {
+    void (*callback)() = _spu_transferCallback;
+    if (callback) {
+        callback();
+        return;
     }
+    Psyz_KernelRaise(HwSPU, EvSpCOMP);
+}
+
+// The copy is already done: a program that sets a transfer callback waits for
+// it, so it must run, but after SpuWrite or SpuRead has returned.
+void _spu_DmaDone(void) {
+    if (_spu_transferCallback) {
+        Psyz_KernelPost(DmaInterrupt);
+        return;
+    }
+    Psyz_KernelRaise(HwSPU, EvSpCOMP);
 }
 #endif
 
