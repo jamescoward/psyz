@@ -235,10 +235,12 @@ int Psyz_QuitRequested(void) {
 // thread then waits for a buffer to come back.
 static aptHookCookie apt_cookie;
 static LightLock clock_lock;
-static int pause_depth;        // suspends and sleeps not yet ended
-static u64 pause_start;        // tick at which pause_depth became 1
-static u64 paused_ticks;       // ticks spent paused, before pause_start
-static u64 paused_ticks_shown; // paused_ticks when Psyz_3dsPollSystem last logged
+// suspends and sleeps not yet ended, and the tick at which the first began
+static int pause_depth;
+static u64 pause_start;
+// ticks spent paused before pause_start, and the part of them already logged
+static u64 paused_ticks;
+static u64 paused_ticks_shown;
 
 static void OnAptEvent(APT_HookType type, void* param) {
     (void)param;

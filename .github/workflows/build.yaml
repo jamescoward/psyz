@@ -201,7 +201,7 @@ jobs:
           if-no-files-found: ignore
 
   # Builds only: the tests need Azahar or a console to run (make test-3ds-emu).
-  3ds:
+  nintendo-3ds:
     runs-on: ubuntu-latest
     container: devkitpro/devkitarm:latest
     steps:
