@@ -82,6 +82,7 @@ static ctru_u32* soc_buffer;
 static const devoptab_t* console_dev; // the bottom screen console
 
 static void FlushStdoutLine(void);
+static void WatchSuspend(void);
 
 static void Shutdown(void) {
     fflush(stdout);
@@ -170,6 +171,7 @@ static void TeeStdout(void) {
 // Runs before main and before any other constructor: the PS1 program has
 // no idea it runs on a 3DS, so the platform sets itself up here.
 __attribute__((constructor(101))) static void Startup(void) {
+    WatchSuspend(); // before anything reads the clock
     APT_CheckNew3DS(&is_new3ds);
     osSetSpeedupEnable(true); // New 3DS: 804 MHz and the L2 cache
     gfxInitDefault();
@@ -221,11 +223,64 @@ int Psyz_QuitRequested(void) {
     return quit_requested;
 }
 
+// ===== the HOME Menu and sleep =====
+//
+// While the HOME Menu is open or the console sleeps, the PS1 sees no time
+// pass: Psyz_OsNowUs leaves those spans out. The root counters and the vblank
+// interrupt then carry on where they stopped instead of firing the missed
+// ones on the interrupt thread, which would run the game's callbacks (its
+// sound driver, its timers) while it is paused. The HOME Menu also opens
+// inside aptMainLoop, which VSync calls on the game's thread, so the game's
+// own code waits there too. NDSP pauses its channels by itself, and the audio
+// thread then waits for a buffer to come back.
+static aptHookCookie apt_cookie;
+static LightLock clock_lock;
+static int pause_depth;        // suspends and sleeps not yet ended
+static u64 pause_start;        // tick at which pause_depth became 1
+static u64 paused_ticks;       // ticks spent paused, before pause_start
+static u64 paused_ticks_shown; // paused_ticks when Psyz_3dsPollSystem last logged
+
+static void OnAptEvent(APT_HookType type, void* param) {
+    (void)param;
+    LightLock_Lock(&clock_lock);
+    switch (type) {
+    case APTHOOK_ONSUSPEND:
+    case APTHOOK_ONSLEEP:
+        if (pause_depth++ == 0) {
+            pause_start = svcGetSystemTick();
+        }
+        break;
+    case APTHOOK_ONRESTORE:
+    case APTHOOK_ONWAKEUP:
+        // a suspend can end with a wake-up and a restore both
+        if (pause_depth > 0 && --pause_depth == 0) {
+            paused_ticks += svcGetSystemTick() - pause_start;
+        }
+        break;
+    default:
+        break;
+    }
+    LightLock_Unlock(&clock_lock);
+}
+
+static void WatchSuspend(void) {
+    LightLock_Init(&clock_lock);
+    aptHook(&apt_cookie, OnAptEvent, NULL);
+}
+
 void Psyz_3dsPollSystem(void) {
     // HOME > Close or the power button: leave like the PSP exit callback
     if (!aptMainLoop()) {
         quit_requested = 1;
         exit(0);
+    }
+    LightLock_Lock(&clock_lock);
+    u64 paused = paused_ticks - paused_ticks_shown;
+    paused_ticks_shown = paused_ticks;
+    LightLock_Unlock(&clock_lock);
+    if (paused) {
+        INFOF("resumed after %.0f ms in the HOME Menu or asleep",
+              Psyz_3dsTicksToUs(paused) / 1000.0);
     }
 }
 
@@ -233,6 +288,9 @@ void Psyz_3dsPollSystem(void) {
 
 uint32_t Psyz_OsNowUs(void) {
     u64 t = svcGetSystemTick();
+    LightLock_Lock(&clock_lock);
+    t -= paused_ticks + (pause_depth ? t - pause_start : 0);
+    LightLock_Unlock(&clock_lock);
     u64 s = t / SYSCLOCK_ARM11;
     u64 rem = t % SYSCLOCK_ARM11;
     return (uint32_t)(s * 1000000u + rem * 1000000u / SYSCLOCK_ARM11);
