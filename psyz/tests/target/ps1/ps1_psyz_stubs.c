@@ -260,6 +260,10 @@ zimage zimage_frontbuffer(void) {
 
     int cw = disp.disp.w ? disp.disp.w : 256;
     int ch = disp.disp.h ? disp.disp.h : 240;
+    // The display shows only screen.h of the area's lines.
+    if (disp.screen.h && disp.screen.h < ch) {
+        ch = disp.screen.h;
+    }
     int cx = disp.disp.x;
     int cy = disp.disp.y;
 

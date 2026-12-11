@@ -10,6 +10,7 @@
 
 #include <psyz.h>
 #include <libcd.h>
+#include <libetc.h>
 #include <libspu.h>
 
 #ifdef _WIN32
@@ -597,6 +598,71 @@ ZTEST(libcd, data_read_advances_through_sectors) {
         zexpect_u8array_eq(expected + 24, payload, sizeof(payload));
     }
 
+    CdControlB(CdlStop, NULL, NULL);
+}
+
+static volatile int g_ready_calls;
+static volatile int g_ready_bad;
+
+// Reads each sector as FF8's movie player does: header, an 8-byte tag, then
+// the rest of the user data, each read carrying on from the last.
+static void ready_cb(u_char intr, u_char* result) {
+    unsigned char expected[SECTOR_SIZE];
+    u_char header[12];
+    u_char tag[8];
+    u_char payload[2040];
+    (void)result;
+    if (intr != CdlDataReady || CdReady(1, NULL) != CdlDataReady) {
+        g_ready_bad = 1;
+        return;
+    }
+    build_data_sector(expected, 1 + g_ready_calls);
+    if (!CdGetSector(header, sizeof(header) / 4) ||
+        !CdGetSector(tag, sizeof(tag) / 4) ||
+        !CdGetSector(payload, sizeof(payload) / 4) ||
+        memcmp(expected + 12, header, sizeof(header)) ||
+        memcmp(expected + 24, tag, sizeof(tag)) ||
+        memcmp(expected + 32, payload, sizeof(payload))) {
+        g_ready_bad = 1;
+    }
+    g_ready_calls++;
+}
+
+ZTEST(libcd, data_read_delivers_sectors_to_the_ready_callback) {
+    int i;
+    load_cue_data(4);
+    g_ready_calls = 0;
+    g_ready_bad = 0;
+    CdReadyCallback(ready_cb);
+    start_read_at(1);
+    for (i = 0; i < 60 && g_ready_calls < 3; i++) {
+        VSync(0);
+    }
+    CdControlB(CdlPause, NULL, NULL);
+    CdReadyCallback(NULL);
+    zprintf("three sectors in at most a second\n");
+    zexpect_s32_ge(3, g_ready_calls);
+    zprintf("each sector in order, read in three parts\n");
+    zexpect_s32_eq(0, g_ready_bad);
+    CdControlB(CdlStop, NULL, NULL);
+}
+
+ZTEST(libcd, cd_read_ends_the_data_read) {
+    u_char buf[2048];
+    int i;
+    load_cue_data(4);
+    g_ready_calls = 0;
+    g_ready_bad = 0;
+    CdReadyCallback(ready_cb);
+    start_read_at(1);
+    zassert_s32_ne(0, CdRead(1, (u_long*)buf, 0));
+    for (i = 0; i < 10; i++) {
+        VSync(0);
+    }
+    CdReadyCallback(NULL);
+    zprintf("no sector reaches the ready callback after CdRead\n");
+    zexpect_s32_eq(0, g_ready_calls);
+    zexpect_s32_eq(CdlNoIntr, CdReady(1, NULL));
     CdControlB(CdlStop, NULL, NULL);
 }
 

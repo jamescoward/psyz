@@ -344,6 +344,14 @@ static int data_read_active = 0;
 static int data_sector_valid = 0;
 static int data_sector_number = 0;
 static int data_getsector_count = 0;
+static int data_getsector_pos = 0;
+// A sector handed to CD_cbready stays readable until the callback returns.
+static int data_sector_pushed = 0;
+// Changes whenever a read starts or stops, so a sector delivery can tell
+// whether its callback started another read.
+static int data_read_gen = 0;
+// Sectors owed to CD_cbready, in 1/60ths of a sector.
+static int data_push_owed = 0;
 
 // Compute the absolute sector of the disc lead-out, used by CdlGetTD with
 // param = 0x00. Equals the absolute sector where the last track's file ends.
@@ -870,6 +878,7 @@ static void psyz_stop() {
     xa.active = 0;
     data_read_active = 0;
     data_sector_valid = 0;
+    data_read_gen++;
     close_track_file();
     cd_buf_pos = 0;
     cd_buf_count = 0;
@@ -882,6 +891,7 @@ static void psyz_pause() {
     xa.active = 0;
     data_read_active = 0;
     data_sector_valid = 0;
+    data_read_gen++;
     Psyz_AudioUnlock();
 }
 
@@ -944,11 +954,16 @@ int CD_getsector(void* madr, int size) {
     size_t bytes = (size_t)size * 4;
     if (!data_sector_valid || !madr)
         return -1;
-    size_t offset = data_getsector_count++ == 0 ? 12u : 24u;
+    // The first read starts at the sector's header, the next ones carry on
+    // from the end of the last but no earlier than the user data.
+    size_t offset = data_getsector_count++ == 0 ? 12u
+                    : data_getsector_pos < 24   ? 24u
+                                                : (size_t)data_getsector_pos;
     if (offset + bytes > sizeof(data_sector))
         return -1;
     memcpy(madr, data_sector + offset, bytes);
-    if (offset == 24u) {
+    data_getsector_pos = (int)(offset + bytes);
+    if (offset == 24u && !data_sector_pushed) {
         data_sector_valid = 0;
         data_sector_number++;
         data_getsector_count = 0;
@@ -990,11 +1005,51 @@ int CD_ready(int mode, u_char* result) {
         }
         data_sector_valid = 1;
         data_getsector_count = 0;
+        data_getsector_pos = 0;
     }
     if (result) {
         result[0] = (u_char)CD_status;
     }
     return CdlDataReady;
+}
+
+// One sector of a CdlReadN or CdlReadS data read, for CD_cbready, as the
+// drive's interrupt does: the callback reads it with CdReady and CdGetSector,
+// and the next delivery brings the following sector.
+static void cd_data_ready(void) {
+    u_char result[8] = {0};
+    int gen = data_read_gen;
+    if (!data_read_active || !CD_cbready) {
+        return;
+    }
+    if (read_data_sector(data_sector_number, data_sector) < 0) {
+        CD_cbready(CdlDiskError, result);
+        return;
+    }
+    data_sector_valid = 1;
+    data_sector_pushed = 1;
+    data_getsector_count = 0;
+    data_getsector_pos = 0;
+    result[0] = (u_char)CD_status;
+    CD_cbready(CdlDataReady, result);
+    data_sector_pushed = 0;
+    if (gen == data_read_gen) {
+        data_sector_valid = 0;
+        data_sector_number++;
+    }
+}
+
+void Psyz_CdVBlank(void) {
+    int owed;
+    if (!data_read_active || !CD_cbready) {
+        data_push_owed = 0;
+        return;
+    }
+    data_push_owed += (CD_mode & CdlModeSpeed) ? 150 : 75;
+    for (owed = data_push_owed / 60; owed > 0; owed--) {
+        Psyz_KernelPost(cd_data_ready);
+    }
+    data_push_owed %= 60;
 }
 static int CD_command(u_char com, u_char* param, u_char* result, s32 arg3);
 
@@ -1054,6 +1109,7 @@ static int CD_command(u_char com, u_char* param, u_char* result, s32 arg3) {
             data_sector_valid = 0;
             data_getsector_count = 0;
             data_read_active = 1;
+            data_read_gen++;
             CD_status |= CdlStatRead;
         }
         break;
@@ -1241,6 +1297,11 @@ int CdRead(int sectors, u_long* buf, int mode) {
     // Sectors come from the read callback or the CUE's tracks, as CdReady's
     // do, so a track that doesn't start at the beginning of its file is read
     // from the right place.
+    // The drive leaves a CdlReadN or CdlReadS stream to read these, so the
+    // stream's CdReadyCallback gets no more sectors.
+    data_read_active = 0;
+    data_sector_valid = 0;
+    data_read_gen++;
     sector = CdPosToInt(&CD_pos);
     for (i = 0; i < sectors; i++) {
         unsigned char sector_raw[SECTOR_SIZE];
