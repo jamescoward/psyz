@@ -47,7 +47,8 @@ void Psyz_KernelPoll(void);
 // Latch completion of a native DMA transfer through the kernel IRQ dispatcher.
 void Psyz_KernelDmaComplete(int channel);
 
-// Called once a vblank: delivers the sectors of a data read to the CdReadyCallback.
+// Called once a vblank: delivers the sectors of a data read to the
+// CdReadyCallback.
 void Psyz_CdVBlank(void);
 
 // FASYNC implementation for memory cards
