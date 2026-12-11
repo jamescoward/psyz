@@ -186,7 +186,8 @@ ZTEST(libpress, idct_matrix_is_the_sdks) {
     for (i = 0; i < sizeof(env.dct); i++) {
         h = (h ^ b[i]) * 0x01000193;
     }
-    zprintf("the IDCT matrix is made with the SDK's values (FNV-1a of its bytes)\n");
+    zprintf("the IDCT matrix is made with the SDK's values (FNV-1a of its "
+            "bytes)\n");
     zexpect_u32_eq(0x5800C1B9, h);
     zexpect_s32_eq(0x5A82, env.dct[0]);
     zexpect_s32_eq(0x7D8A, env.dct[8]);

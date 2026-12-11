@@ -3033,7 +3033,8 @@ static unsigned fnv1a(const void* p, size_t n) {
 ZTEST(gte, tables_are_the_sdks) {
     Psyz_GteMakeTables();
     zprintf("each table is made with the SDK's values (FNV-1a of its bytes)\n");
-    zexpect_u32_eq(0xCAF6B0ED, fnv1a(psyz_rcossin_tbl, sizeof(psyz_rcossin_tbl)));
+    zexpect_u32_eq(
+        0xCAF6B0ED, fnv1a(psyz_rcossin_tbl, sizeof(psyz_rcossin_tbl)));
     zexpect_u32_eq(0xD73341FF, fnv1a(psyz_unr_table, sizeof(psyz_unr_table)));
     zexpect_u32_eq(0x7905E6D4, fnv1a(SQRT, sizeof(SQRT)));
     zexpect_u32_eq(0x9EE15813, fnv1a(s_rsqrt_table, sizeof(s_rsqrt_table)));
