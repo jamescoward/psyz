@@ -210,6 +210,27 @@ ZTEST(gpu, drawprim_drawing_offset) {
     zimage_free(&frame);
 }
 
+// The display shows the DISPENV's screen.h lines, not the whole 240.
+ZTEST(gpu, display_height_follows_screen_h) {
+    DISPENV disp = cdb->disp;
+    zimage frame;
+
+    disp.screen.h = 216;
+    PutDispEnv(&disp);
+    VSync(0);
+    frame = zimage_frontbuffer();
+    zexpect_s32_eq(SCREEN_WIDTH, frame.width);
+    zexpect_s32_eq(216, frame.height);
+    zimage_free(&frame);
+
+    disp.screen.h = 0;
+    PutDispEnv(&disp);
+    VSync(0);
+    frame = zimage_frontbuffer();
+    zexpect_s32_eq(SCREEN_HEIGHT, frame.height);
+    zimage_free(&frame);
+}
+
 // One OT whose chain hops between three primitive buffers allocated apart
 // from each other and from the OT, and back into the OT between them.
 ZTEST(gpu, drawotag_chain_crosses_buffers) {

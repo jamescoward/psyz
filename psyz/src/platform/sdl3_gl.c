@@ -256,6 +256,9 @@ static unsigned internal_res = 1;
 static unsigned set_internal_res = 1;
 static GLposi display_area = {0, 0};
 static GLposi display_size = {256, 240};
+// Scanlines between the display's vertical range (DISPENV.screen.h): a
+// captured frame of the display area shows no more than these.
+static int disp_lines = 240;
 static GLposi cur_display_size = {-1, -1};
 static GLposi draw_offset = {0, 0};
 static GLposi draw_area_start = {0, 0};
@@ -1063,6 +1066,11 @@ static unsigned char* AllocRgb888Region(
     return pixels;
 }
 
+static int CapturedLines(int h, unsigned res) {
+    int lines = disp_lines * (display_size.y > 256 ? 2 : 1) * (int)res;
+    return lines < h ? lines : h;
+}
+
 unsigned char* Psyz_VideoAllocCapturedFrame(int* w, int* h) {
     VideoLayout layout = ResolveVideoLayout();
     int fb_index = layout.native && !display_rgb24 && vram_fbo
@@ -1071,12 +1079,15 @@ unsigned char* Psyz_VideoAllocCapturedFrame(int* w, int* h) {
     if (fb_index >= 0 && PrepareCanvas(&layout, fb_index)) {
         *w = layout.canvas.w * (int)canvas_res;
         *h = layout.canvas.h * (int)canvas_res;
+        if (layout.canvas.h == layout.fb.h) {
+            *h = CapturedLines(*h, canvas_res);
+        }
         Draw_FlushBuffer();
         return AllocRgb888Region(canvas_fbo[fb_index], 0, 0, *w, *h);
     }
     SyncCanvasesForRead();
     *w = display_size.x;
-    *h = display_size.y;
+    *h = CapturedLines(display_size.y, 1);
     return display_rgb24
                ? AllocRgb24Region(display_area.x, display_area.y, *w, *h)
                : AllocRgb888Region(
@@ -1191,8 +1202,7 @@ void Draw_DisplayHorizontalRange(unsigned int start, unsigned int end) {
 }
 
 void Draw_DisplayVerticalRange(unsigned int start, int unsigned end) {
-    (void)start;
-    (void)end;
+    disp_lines = end > start ? (int)(end - start) : 1;
 }
 
 void Draw_SetDisplayMode(DisplayMode* mode) {
