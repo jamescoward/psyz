@@ -1297,6 +1297,11 @@ int CdRead(int sectors, u_long* buf, int mode) {
     // Sectors come from the read callback or the CUE's tracks, as CdReady's
     // do, so a track that doesn't start at the beginning of its file is read
     // from the right place.
+    // The drive leaves a CdlReadN or CdlReadS stream to read these, so the
+    // stream's CdReadyCallback gets no more sectors.
+    data_read_active = 0;
+    data_sector_valid = 0;
+    data_read_gen++;
     sector = CdPosToInt(&CD_pos);
     for (i = 0; i < sectors; i++) {
         unsigned char sector_raw[SECTOR_SIZE];

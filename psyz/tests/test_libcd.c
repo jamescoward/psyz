@@ -647,6 +647,25 @@ ZTEST(libcd, data_read_delivers_sectors_to_the_ready_callback) {
     CdControlB(CdlStop, NULL, NULL);
 }
 
+ZTEST(libcd, cd_read_ends_the_data_read) {
+    u_char buf[2048];
+    int i;
+    load_cue_data(4);
+    g_ready_calls = 0;
+    g_ready_bad = 0;
+    CdReadyCallback(ready_cb);
+    start_read_at(1);
+    zassert_s32_ne(0, CdRead(1, (u_long*)buf, 0));
+    for (i = 0; i < 10; i++) {
+        VSync(0);
+    }
+    CdReadyCallback(NULL);
+    zprintf("no sector reaches the ready callback after CdRead\n");
+    zexpect_s32_eq(0, g_ready_calls);
+    zexpect_s32_eq(CdlNoIntr, CdReady(1, NULL));
+    CdControlB(CdlStop, NULL, NULL);
+}
+
 ZTEST(libcd, data_read_uses_the_read_callback) {
     unsigned char expected[SECTOR_SIZE];
     u_char header[12];
