@@ -2178,7 +2178,6 @@ void Psyz_GteRotAverageNclipColorCol3(
                otz, flag, opz, 1, 1);
 }
 
-
 static long vector_normal(short x, short y, short z, int out[3]) {
     int sq = (int)((unsigned)(x * x) + (unsigned)(y * y) + (unsigned)(z * z));
     unsigned u = sq < 0 ? ~(unsigned)sq : (unsigned)sq;

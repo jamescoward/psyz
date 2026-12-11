@@ -200,6 +200,24 @@ jobs:
             ztest/selftest/expected/*.actual.png
           if-no-files-found: ignore
 
+  # Builds only: the tests need Azahar or a console to run (make test-3ds-emu).
+  nintendo-3ds:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm:latest
+    steps:
+      - name: Clone repo
+        uses: actions/checkout@v4
+      - name: Build the tests
+        run: make -C psyz test-3ds
+      - name: Build a sample
+        run: |
+          cmake -G Ninja -DCMAKE_TOOLCHAIN_FILE=$PWD/psyz/src/3ds/3ds.cmake -S samples/gpu_balls -B build/3ds-balls
+          cmake --build build/3ds-balls
+      - name: Build the library as a port that brings its own reverb presets does
+        run: |
+          cmake -G Ninja -DCMAKE_TOOLCHAIN_FILE=$PWD/psyz/src/3ds/3ds.cmake -DPSYZ_SDK_REVERB_PRESETS=OFF -S psyz -B build/3ds-port
+          cmake --build build/3ds-port --target psyz
+
   ios:
     runs-on: macos-latest
     env:

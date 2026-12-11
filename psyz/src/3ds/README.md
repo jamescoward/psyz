@@ -72,7 +72,14 @@ relative path missing on the SD card is looked up in the romfs.
 
 **Controls.** Positions match the PS1 pad: X is triangle, B is cross, Y is
 square, A is circle. L and R are L1 and R1, ZL and ZR are L2 and R2. The
-Circle Pad and C-stick are the analogue sticks. HOME closes the game.
+Circle Pad and C-stick are the analogue sticks.
+
+**HOME and sleep.** HOME opens the HOME Menu at the game's next VSync; closing
+the program from there ends it. While the HOME Menu is open or the console
+sleeps, no time passes for the PS1: the root counters and the vblank
+interrupt stop, so the game's callbacks don't run, and they carry on where
+they stopped when it comes back. The log says how long it was away. A game
+that doesn't call VSync (a long load) doesn't answer HOME until it does.
 
 ## Memory and the arena
 
