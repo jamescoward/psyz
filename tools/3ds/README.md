@@ -15,9 +15,10 @@ environment does), and from a Docker image otherwise:
 | `devkitpro/devkitarm` | arm-none-eabi GCC, libctru, citro3d, citro2d, 3dsxtool | about 2 GB |
 | `linuxserver/azahar` | Azahar (Qt), Xvfb, openbox, xdotool, ffmpeg | about 7.4 GB |
 
-`images.sh` names them; set `T3DS_DKP_IMAGE` or `T3DS_AZAHAR_IMAGE` to pin a
-tag. The `-d`/`--dump-video` option of this Azahar build does nothing (it is
-built without the video dumper), so the runner takes screenshots instead.
+`images.sh` names them; set `T3DS_DKP_IMAGE` or `T3DS_AZAHAR_IMAGE` to use
+another tag. The Azahar image is pinned (`images.sh` says why). The
+`-d`/`--dump-video` option of this Azahar build does nothing (it is built
+without the video dumper), so the runner takes screenshots instead.
 
 ## Quick start
 
