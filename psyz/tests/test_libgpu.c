@@ -408,6 +408,44 @@ ZTEST(gpu, draw_gt4) {
     ASSERT_FRAME("draw_gt4", 1, 1.0f);
 }
 
+// Bit 15 of a CLUT word is not part of the CLUT's place in VRAM.
+ZTEST(gpu, clut_bit_15_is_ignored) {
+    static const u_short colors[16] = {0, 0x03E0};
+    static u_short texels[4 * 16];
+    RECT clut_rect = {512, 216, 16, 1}, page_rect = {640, 0, 4, 16};
+    DR_MODE* mode = &cdb->drmode[0];
+    zimage frame;
+    int i;
+
+    for (i = 0; i < LEN(texels); i++) {
+        texels[i] = 0x1111;
+    }
+    LoadImage(&clut_rect, (u_long*)colors);
+    LoadImage(&page_rect, (u_long*)texels);
+    DrawSync(0);
+    for (i = 0; i < 2; i++) {
+        SPRT* sprt = &cdb->sprt[i];
+        setSprt(sprt);
+        setRGB0(sprt, 0x80, 0x80, 0x80);
+        setXY0(sprt, 16 + i * 32, 32);
+        setWH(sprt, 16, 16);
+        setUV0(sprt, 0, 0);
+        sprt->clut = getClut(512, 216) | (i ? 0x8000 : 0);
+        addPrim(cdb->ot, sprt);
+    }
+    SetDrawMode(mode, 0, 0, getTPage(0, 0, 640, 0), NULL);
+    addPrim(cdb->ot, mode);
+    DrawOTag(cdb->ot);
+    DrawSync(0);
+    VSync(0);
+    PutDispEnv(&cdb->disp);
+    VSync(0);
+    frame = zimage_frontbuffer();
+    zexpect_u16_eq(0x03E0, FramePixel(&frame, 24, 40));
+    zexpect_u16_eq(0x03E0, FramePixel(&frame, 56, 40));
+    zimage_free(&frame);
+}
+
 // Every pair of 5-bit values in each semi-transparency mode: the background
 // changes along x, the source along y, 2 pixels each.
 ZTEST(gpu, blend_every_pair_of_values) {

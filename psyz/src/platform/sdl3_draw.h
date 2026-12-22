@@ -36,8 +36,10 @@ typedef struct {
 #define TPAGE_POLYGON 0x2000   // flag a polygon to sample at PS1 integer coords
 
 #define VRGBA(p) (*(unsigned int*)(&((p).r)))
+// The GPU ignores bit 15 of a CLUT word, and the shaders do not mask it.
 #define SET_TC(p, tpage, clut)                                                 \
-    (p)->t = (u16)(tpage), (p)->c = (u16)(clut), (p)->twin = cur_twin;
+    (p)->t = (u16)(tpage), (p)->c = (u16)((clut) & 0x7FFF),                    \
+    (p)->twin = cur_twin;
 #define SET_TC_ALL(p, t, c)                                                    \
     SET_TC(p, t, c)                                                            \
     SET_TC(&(p)[1], t, c) SET_TC(&(p)[2], t, c) SET_TC(&(p)[3], t, c)
