@@ -559,37 +559,38 @@ ZTEST(gpu, drawn_pixels_as_a_texture) {
 }
 
 // MoveImage of pixels that were just drawn, on whole tiles and off them, then
-// drawing over the source. Some renderers set bit 15 of what they draw.
+// drawing over the source. Some renderers set bit 15 of what they draw, and
+// some can only read back what is on the screen.
 ZTEST(gpu, move_drawn_pixels) {
     DRAWENV env;
-    RECT rect = {640, 256, 32, 16};
-    RECT odd = {643, 258, 20, 9}, page = {512, 256, 256, 128};
+    RECT rect = {256, 64, 32, 16};
+    RECT odd = {259, 66, 20, 9}, page = {128, 64, 192, 128};
 
     ClearImage(&page, 0, 0, 0);
-    SetDefDrawEnv(&env, 0, 0, 1024, 512);
+    SetDefDrawEnv(&env, 0, 0, 320, 240);
     PutDrawEnv(&env);
-    DrawTileAt(640, 256, 0xF8, 0, 0, 0);
-    DrawTileAt(656, 256, 0, 0xF8, 0, 0);
-    DrawTileAt(544, 256, 0, 0, 0xF8, 0);
-    MoveImage(&rect, 520, 264);
-    MoveImage(&odd, 521, 301);
+    DrawTileAt(256, 64, 0xF8, 0, 0, 0);
+    DrawTileAt(272, 64, 0, 0xF8, 0, 0);
+    DrawTileAt(160, 64, 0, 0, 0xF8, 0);
+    MoveImage(&rect, 136, 72);
+    MoveImage(&odd, 137, 109);
     DrawSync(0);
-    DrawTileAt(640, 256, 0xF8, 0xF8, 0xF8, 0);
-    zexpect_u16_eq(0x7FFF, PixelAt(640, 256) & 0x7FFF);
-    zexpect_u16_eq(0, PixelAt(519, 264) & 0x7FFF);
-    zexpect_u16_eq(0x001F, PixelAt(520, 264) & 0x7FFF);
-    zexpect_u16_eq(0x001F, PixelAt(535, 279) & 0x7FFF);
-    zexpect_u16_eq(0x03E0, PixelAt(536, 264) & 0x7FFF);
-    zexpect_u16_eq(0x03E0, PixelAt(551, 271) & 0x7FFF);
+    DrawTileAt(256, 64, 0xF8, 0xF8, 0xF8, 0);
+    zexpect_u16_eq(0x7FFF, PixelAt(256, 64) & 0x7FFF);
+    zexpect_u16_eq(0, PixelAt(135, 72) & 0x7FFF);
+    zexpect_u16_eq(0x001F, PixelAt(136, 72) & 0x7FFF);
+    zexpect_u16_eq(0x001F, PixelAt(151, 87) & 0x7FFF);
+    zexpect_u16_eq(0x03E0, PixelAt(152, 72) & 0x7FFF);
+    zexpect_u16_eq(0x03E0, PixelAt(167, 79) & 0x7FFF);
     zexpect_u16_eq(
-        0x7C00, PixelAt(552, 264) & 0x7FFF); // the blue tile beside it
-    zexpect_u16_eq(0, PixelAt(536, 280) & 0x7FFF);
-    zexpect_u16_eq(0x001F, PixelAt(521, 301) & 0x7FFF);
-    zexpect_u16_eq(0x001F, PixelAt(533, 309) & 0x7FFF);
-    zexpect_u16_eq(0x03E0, PixelAt(534, 301) & 0x7FFF);
-    zexpect_u16_eq(0x03E0, PixelAt(540, 309) & 0x7FFF);
-    zexpect_u16_eq(0, PixelAt(541, 301) & 0x7FFF);
-    zexpect_u16_eq(0, PixelAt(534, 310) & 0x7FFF);
+        0x7C00, PixelAt(168, 72) & 0x7FFF); // the blue tile beside it
+    zexpect_u16_eq(0, PixelAt(152, 88) & 0x7FFF);
+    zexpect_u16_eq(0x001F, PixelAt(137, 109) & 0x7FFF);
+    zexpect_u16_eq(0x001F, PixelAt(149, 117) & 0x7FFF);
+    zexpect_u16_eq(0x03E0, PixelAt(150, 109) & 0x7FFF);
+    zexpect_u16_eq(0x03E0, PixelAt(156, 117) & 0x7FFF);
+    zexpect_u16_eq(0, PixelAt(157, 109) & 0x7FFF);
+    zexpect_u16_eq(0, PixelAt(150, 118) & 0x7FFF);
 }
 
 // Every pair of 5-bit values in each semi-transparency mode: the background
