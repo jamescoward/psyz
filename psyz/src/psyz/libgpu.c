@@ -166,6 +166,9 @@ static void DispatchPackets(u_long* buf, int len) {
                       consumed);
                 break;
             }
+            if (code >= 0x04 && code <= 0x1E) {
+                break; // no-ops: some games' packets end in such words
+            }
             WARNF("unsupported command %02X", code);
         }
     }
