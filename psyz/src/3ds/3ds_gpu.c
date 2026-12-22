@@ -144,7 +144,6 @@ static bool frame_open;
 static u32 frame_id = 1;
 static DrawState cur_state;
 static bool state_valid;
-static int cur_slot = TC_NO_SLOT;
 
 // ===== PS1 GPU state =====
 
@@ -237,7 +236,6 @@ static void BeginFrame(void) {
     BindPipeline();
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, loc_proj, &proj_vram);
     state_valid = false;
-    cur_slot = TC_NO_SLOT;
     scissor_key[0] = -1;
 }
 
@@ -717,9 +715,9 @@ static u64 BlockMask(int u0, int v0, int u1, int v1) {
     return mask;
 }
 
-static bool KeyDirty(const TcKey* key) {
+static bool BlocksDirty(const TcKey* key, u64 blocks) {
     TcRect r[4];
-    int n = Tc_KeySources(key, r);
+    int n = Tc_KeySources(key, blocks, r);
     for (int i = 0; i < n; i++) {
         if (RectDirty(r[i].x, r[i].y, r[i].w, r[i].h)) {
             return true;
@@ -728,83 +726,50 @@ static bool KeyDirty(const TcKey* key) {
     return false;
 }
 
-// Recent lookups: while no VRAM write happened (the cache version did not
-// move) in the same frame, a key maps to the same slot without walking the
-// cache. gpu_balls draws 4000 sprites over 32 CLUTs.
-#define MEMO_SIZE 64
-static struct {
-    TcKey key;
-    int slot;
-    u32 version, frame;
-} memo[MEMO_SIZE];
-
-static unsigned MemoIndex(const TcKey* k) {
-    unsigned h = k->page * 31u + k->depth * 7u + k->clut * 131u + k->twin;
-    return (h ^ (h >> 7)) & (MEMO_SIZE - 1);
-}
-
-static bool SameKey(const TcKey* a, const TcKey* b) {
-    return a->page == b->page && a->depth == b->depth && a->clut == b->clut &&
-           a->twin == b->twin;
-}
-
-// Slot holding the page decoded over texels [u0, u1] x [v0, v1], or
-// TC_NO_SLOT. Opens a frame.
-static int PrepareTexture(const TcKey* key, int u0, int v0, int u1, int v1) {
+// The slot holding the page with texels [u0, u1] x [v0, v1] up to date, or
+// TC_NO_SLOT. *classes gets their TC_HAS_*. Opens a frame.
+static int PrepareTexture(
+    const TcKey* key, int u0, int v0, int u1, int v1, unsigned* classes) {
     BeginFrame();
     const u64 need = BlockMask(u0, v0, u1, v1);
-    const unsigned mi = MemoIndex(key);
-    if (memo[mi].version == tc.version && memo[mi].frame == frame_id &&
-        SameKey(&memo[mi].key, key)) {
-        TcEntry* e = &tc.slots[memo[mi].slot];
-        if (e->valid && !(~e->decoded & need)) {
-            e->last_used = ++tc.clock; // already marked for this frame
-            tc.stats.hits++;
-            return memo[mi].slot;
-        }
+    int slot = Tc_Find(&tc, key);
+    u64 stale = Tc_Stale(&tc, slot, key, need);
+    if (!stale) {
+        tc.stats.hits++;
+        *classes = Tc_Use(&tc, slot, need);
+        return slot;
     }
-    int slot = Tc_Lookup(&tc, key);
+    tc.stats.misses++;
+    if (BlocksDirty(key, stale)) {
+        // the texels or the CLUT were drawn into: read the GPU's pixels
+        Readback();
+        BeginFrame();
+    }
+    u64 t0 = svcGetSystemTick();
+    u64 written;
+    const int found = slot;
+    slot = Tc_Refresh(&tc, found, key, shadow, need, stale, &written);
     if (slot == TC_NO_SLOT) {
         // every slot is sampled by this frame
         fs.forced_flushes++;
         SyncGpu();
         BeginFrame();
-        slot = Tc_Lookup(&tc, key);
+        slot = Tc_Refresh(&tc, found, key, shadow, need, stale, &written);
         if (slot == TC_NO_SLOT) {
             return TC_NO_SLOT;
         }
     }
-    if (~tc.slots[slot].decoded & need) {
-        if (KeyDirty(key)) {
-            // the page or its CLUT was drawn into: read the GPU's pixels
-            Readback();
-            BeginFrame();
-            // the readback started a frame: the slot is no longer busy, and
-            // the lookup stays valid
+    for (int by = 0; by < TC_BLOCKS_PER_ROW; by++) {
+        if (written >> (by * TC_BLOCKS_PER_ROW) & 0xFF) {
+            // a row of blocks is contiguous; the page's last one comes first
+            const u32 bytes = TC_PAGE_SIZE * TC_BLOCK * sizeof(u32);
+            GSPGPU_FlushDataCache(
+                (u8*)tc.pixels[slot] + (TC_BLOCKS_PER_ROW - 1 - by) * bytes,
+                bytes);
         }
-        u64 t0 = svcGetSystemTick();
-        if (Tc_Prepare(&tc, slot, shadow, u0, v0, u1, v1)) {
-            // rows v0..v1 are the memory rows 255-v1..255-v0, contiguous in
-            // whole 8-row strips of the tiled surface
-            int strip0 = (TC_PAGE_SIZE - 1 - v1) / 8;
-            int strip1 = (TC_PAGE_SIZE - 1 - v0) / 8;
-            const u32 strip = TC_PAGE_SIZE * 8 * sizeof(u32);
-            GSPGPU_FlushDataCache((u8*)tc.pixels[slot] + strip0 * strip,
-                                  (u32)(strip1 - strip0 + 1) * strip);
-            if (slot == cur_slot) {
-                // the bound texture changed: rebind it, which clears the
-                // GPU's texture cache
-                state_valid = false;
-            }
-        }
-        fs.decode_ticks += svcGetSystemTick() - t0;
-    } else {
-        Tc_Prepare(&tc, slot, shadow, u0, v0, u1, v1); // marks it used
     }
-    memo[mi].key = *key;
-    memo[mi].slot = slot;
-    memo[mi].version = tc.version;
-    memo[mi].frame = frame_id;
+    fs.decode_ticks += svcGetSystemTick() - t0;
+    *classes = Tc_Use(&tc, slot, need);
     return slot;
 }
 
@@ -1039,11 +1004,11 @@ static void EmitPolygon(const PVert* p, int n, bool poly, bool textured,
             v0 = 0;
             v1 = 255;
         }
-        int slot = PrepareTexture(&key, u0, v0, u1, v1);
+        unsigned classes;
+        int slot = PrepareTexture(&key, u0, v0, u1, v1, &classes);
         if (slot == TC_NO_SLOT) {
             return;
         }
-        unsigned classes = tc.slots[slot].classes;
         if (!classes) {
             return; // every texel is transparent
         }
@@ -1069,9 +1034,6 @@ static void EmitPolygon(const PVert* p, int n, bool poly, bool textured,
     const u8 alpha = TC_ALPHA_OPAQUE;
     for (int pass = 0; pass < n_passes; pass++) {
         ApplyState(&passes[pass]);
-        if (textured) {
-            cur_slot = s.tex;
-        }
         Vtx* out = &varena[vused];
         int du = 0, dv = 0;
         if (textured) {
@@ -1744,15 +1706,15 @@ static void ShowStats(void) {
         "\x1b[1;1H%5.1f fps  cpu %5.2f ms  gpu %5.2f ms\x1b[K\n"
         "wait: frame %5.2f sync %5.2f vbl %5.2f\x1b[K\n"
         "calls %5.0f verts %6.0f cmdbuf %3.0f%%\x1b[K\n"
-        "tex hit %u miss %u inv %u dec %.2f ms\x1b[K\n"
+        "tex hit %u miss %u same %u dec %.2f ms\x1b[K\n"
         "readback %4.1f flush %4.1f /frame\x1b[K\n"
         "spu %4.0f us/buf, %u underruns, core %d\x1b[K",
         fps, Ms(d.cpu_ticks) / n, (double)C3D_GetDrawingTime(),
         Ms(d.begin_wait) / n, Ms(d.sync_wait) / n, Ms(d.vblank_wait) / n,
         d.draw_calls / n, d.vertices / n, (double)C3D_GetCmdBufUsage() * 100.0,
         (unsigned)tc.stats.hits, (unsigned)tc.stats.misses,
-        (unsigned)tc.stats.invalidations, Ms(d.decode_ticks) / n,
-        d.readbacks / n, d.forced_flushes / n, mix_us, underruns, audio_core);
+        (unsigned)tc.stats.unchanged, Ms(d.decode_ticks) / n, d.readbacks / n,
+        d.forced_flushes / n, mix_us, underruns, audio_core);
     if (len > 0) {
         Psyz_3dsStatsPrint(text, MIN((size_t)len, sizeof(text) - 1));
     }

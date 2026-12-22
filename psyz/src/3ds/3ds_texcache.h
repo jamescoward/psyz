@@ -4,7 +4,7 @@
 // * PICA200 texture layout: 8x8 Morton tiles, rows stored bottom-up;
 // * PS1 <-> PICA texel formats;
 // * PS1 texture pages decoded through their CLUT into PICA RGBA8 textures;
-// * a cache of decoded pages, invalidated by VRAM writes.
+// * a cache of decoded pages, checked against VRAM writes block by block.
 //
 // The PICA200 has no paletted textures and no programmable fragment stage,
 // so 4-bit and 8-bit pages are expanded on the CPU, as the PSP backend does
@@ -23,6 +23,31 @@
 
 #define TC_VRAM_W 1024
 #define TC_VRAM_H 512
+
+// ===== bit masks =====
+
+// Position of the lowest and highest set bit; mask is not 0.
+#ifdef _MSC_VER // the host tests
+static inline int Tc_LowBit(uint64_t mask) {
+    int bit = 0;
+    for (; !(mask & 1); mask >>= 1) {
+        bit++;
+    }
+    return bit;
+}
+static inline int Tc_HighBit(uint64_t mask) {
+    int bit = -1;
+    for (; mask; mask >>= 1) {
+        bit++;
+    }
+    return bit;
+}
+#else
+static inline int Tc_LowBit(uint64_t mask) { return __builtin_ctzll(mask); }
+static inline int Tc_HighBit(uint64_t mask) {
+    return 63 - __builtin_clzll(mask);
+}
+#endif
 
 // ===== PICA texture layout =====
 
@@ -136,12 +161,13 @@ uint16_t Tc_SampleVram(const uint16_t* vram, const TcKey* key, int u, int v);
 unsigned Tc_DecodeBlock(
     const uint16_t* vram, const TcKey* key, int bx, int by, uint32_t* dst);
 
-// VRAM rectangles a key reads: the page and the CLUT, split where they wrap
+// VRAM rectangles that the given blocks of a page are decoded from (bit
+// by * 8 + bx): a box around their texels, and the CLUT, split where they wrap
 // around x = 1024. Returns the number of rectangles (at most 4).
 typedef struct {
     int x, y, w, h;
 } TcRect;
-int Tc_KeySources(const TcKey* key, TcRect out[4]);
+int Tc_KeySources(const TcKey* key, uint64_t blocks, TcRect out[4]);
 
 // ===== VRAM write tracking =====
 
@@ -164,14 +190,25 @@ void Tc_ForEachVBlock(
 // every miss then needs a new GPU frame.
 #define TC_SLOTS 64
 
+#define TC_BLOCKS (TC_BLOCKS_PER_ROW * TC_BLOCKS_PER_ROW)
+
+// A page's blocks are bits by * 8 + bx of a 64-bit mask.
 typedef struct {
     TcKey key;
     bool valid;
-    uint32_t version;    // VRAM version the decoded blocks match
-    uint64_t decoded;    // bit by * 8 + bx: block decoded
-    unsigned classes;    // TC_HAS_* over the decoded blocks
-    uint32_t last_frame; // frame of the last draw that sampled it
-    uint32_t last_used;  // LRU clock
+    uint64_t decoded;         // blocks that hold texels
+    uint64_t current;         // those that match VRAM as of current_version
+    uint32_t current_version; // VRAM version
+    uint64_t sampled;         // blocks that draws of last_frame sample
+    uint32_t last_frame;      // frame of the last draw that sampled it
+    uint32_t last_used;       // LRU clock
+    uint32_t clut_version;    // VRAM version clut_hash was taken at
+    uint32_t clut_hash;
+    // for each block: the VRAM version it was last found to match, the hash
+    // of what it was decoded from, and its TC_HAS_* classes
+    uint32_t version[TC_BLOCKS];
+    uint32_t hash[TC_BLOCKS];
+    uint8_t classes[TC_BLOCKS];
 } TcEntry;
 
 typedef struct {
@@ -182,8 +219,12 @@ typedef struct {
     uint32_t version; // bumped by every VRAM write
     uint32_t clock;
     uint32_t frame; // GPU frame being built: its draws are not executed yet
+    uint8_t memo[TC_SLOTS]; // slot each key was last found in, by key hash
     struct {
-        uint32_t hits, misses, blocks_decoded, invalidations, evictions;
+        // lookups of a page that had all its blocks, and that did not; blocks
+        // decoded; blocks written to but found unchanged; pages moved because
+        // the frame still samples the old texels; pages thrown out
+        uint32_t hits, misses, blocks_decoded, unchanged, moves, evictions;
     } stats;
 } TcCache;
 
@@ -191,30 +232,37 @@ typedef struct {
 // first n_slots slots (1 to TC_SLOTS).
 void Tc_Init(TcCache* c, uint32_t* const pixels[TC_SLOTS], int n_slots);
 
-// Records a VRAM write: every entry that reads from the rectangle is
-// decoded again before its next use.
+// Records a VRAM write: every block decoded from the rectangle is checked
+// before its next use, and decoded again if what it was decoded from changed.
 void Tc_NoteWrite(TcCache* c, int x, int y, int w, int h);
 
 // A new GPU frame starts: the GPU has finished every draw of earlier frames,
 // so their textures may be overwritten.
 void Tc_BeginFrame(TcCache* c, uint32_t frame);
 
-// Result of Tc_Lookup.
+// No slot.
 #define TC_NO_SLOT (-1)
 
-// Returns the slot holding key, or a slot to decode it into (its decoded
-// mask cleared), or TC_NO_SLOT when every slot is sampled by draws of the
-// current frame: the caller must submit the frame and wait for the GPU, then
-// call Tc_BeginFrame and retry. A slot whose decoded texels are stale is
-// never rewritten while the current frame may still sample them: the key
-// moves to another slot.
-int Tc_Lookup(TcCache* c, const TcKey* key);
+// The slot that holds key, or TC_NO_SLOT.
+int Tc_Find(TcCache* c, const TcKey* key);
 
-// Decodes the blocks of slot that cover texels [u0, u1] x [v0, v1] (inclusive,
-// 0-255) and are not decoded yet, then marks the slot as sampled by the
-// current frame. Returns the number of blocks decoded; the caller flushes the
-// data cache over the slot when it is not zero.
-int Tc_Prepare(
-    TcCache* c, int slot, const uint16_t* vram, int u0, int v0, int u1, int v1);
+// Which of the blocks in need may not match VRAM any more, or are not decoded
+// yet, in the slot Tc_Find gave (or TC_NO_SLOT: all of them). Before
+// Tc_Refresh, the caller makes sure that VRAM is up to date in their
+// Tc_KeySources.
+uint64_t Tc_Stale(TcCache* c, int slot, const TcKey* key, uint64_t need);
+
+// Brings the stale blocks of key up to date with VRAM. slot is what Tc_Find
+// gave. Returns the slot that has all the blocks in need, which is another one
+// when draws of the current frame still sample texels that had to change, or
+// TC_NO_SLOT when the frame samples every slot: the caller must submit the
+// frame and wait for the GPU, then call Tc_BeginFrame and retry. *written gets
+// the blocks whose texels were written: the caller flushes the data cache.
+int Tc_Refresh(TcCache* c, int slot, const TcKey* key, const uint16_t* vram,
+               uint64_t need, uint64_t stale, uint64_t* written);
+
+// A draw of the current frame samples the given blocks of the slot. Returns
+// their TC_HAS_* classes.
+unsigned Tc_Use(TcCache* c, int slot, uint64_t blocks);
 
 #endif

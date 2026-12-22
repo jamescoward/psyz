@@ -100,43 +100,73 @@ uint16_t Tc_SampleVram(const uint16_t* vram, const TcKey* k, int u, int v) {
     }
 }
 
-unsigned Tc_DecodeBlock(
-    const uint16_t* vram, const TcKey* k, int bx, int by, uint32_t* dst) {
-    unsigned classes = 0;
-    const int u0 = bx * TC_BLOCK, v0 = by * TC_BLOCK;
-    if (!k->twin && k->depth < 2) {
-        // fast path: no window, one CLUT row read per texel
-        const int tx = PageX(k), ty = PageY(k);
-        const uint16_t* clut = &vram[((k->clut >> 6) & 511) * TC_VRAM_W];
-        const int cx = (k->clut & 0x3F) * 16;
-        for (int v = v0; v < v0 + TC_BLOCK; v++) {
-            const uint16_t* row = &vram[(ty + v) * TC_VRAM_W];
-            const uint32_t mrow = Tc_ImageRow((uint32_t)v, TC_PAGE_SIZE);
-            for (int u = u0; u < u0 + TC_BLOCK; u++) {
-                int index;
-                if (k->depth == 0) {
-                    index = (row[(tx + u / 4) & 1023] >> ((u & 3) * 4)) & 15;
-                } else {
-                    index = (row[(tx + u / 2) & 1023] >> ((u & 1) * 8)) & 255;
+// VRAM halfwords that a block of texels is wide, by depth.
+static const uint8_t block_w[] = {TC_BLOCK / 4, TC_BLOCK / 2, TC_BLOCK};
+
+// The first halfword of block (bx, by) of a page with no texture window. The
+// rest of its columns follow without wrapping around x = 1024.
+static const uint16_t* BlockStart(
+    const uint16_t* vram, const TcKey* k, int bx, int by) {
+    const int x = (PageX(k) + bx * block_w[k->depth]) & 1023;
+    return &vram[(PageY(k) + by * TC_BLOCK) * TC_VRAM_W + x];
+}
+
+static int ClutSize(const TcKey* k) {
+    return k->depth == 0 ? 16 : k->depth == 1 ? 256 : 0;
+}
+
+// The CLUT as RGBA8 texels.
+static void ExpandClut(const uint16_t* vram, const TcKey* k, uint32_t* out) {
+    const uint16_t* row = &vram[((k->clut >> 6) & 511) * TC_VRAM_W];
+    const int x = (k->clut & 0x3F) * 16;
+    for (int i = 0; i < ClutSize(k); i++) {
+        out[i] = Tc_TexelRgba8(row[(x + i) & 1023]);
+    }
+}
+
+// clut: from ExpandClut, unused for 15-bit pages and with a texture window.
+static unsigned DecodeBlock(
+    const uint16_t* vram, const TcKey* k, const uint32_t* clut, int bx, int by,
+    uint32_t* dst) {
+    const uint16_t* block = BlockStart(vram, k, bx, by);
+    unsigned seen = 0; // bit alpha / 64 of every texel
+    for (int ty = 0; ty < TC_BLOCK; ty += 8) {
+        for (int tx = 0; tx < TC_BLOCK; tx += 8) {
+            uint32_t* tile = &dst[Tc_TileAt(
+                (uint32_t)(bx * TC_BLOCK + tx), (uint32_t)(by * TC_BLOCK + ty),
+                TC_PAGE_SIZE, TC_PAGE_SIZE)];
+            const uint8_t* at = tile_order;
+            const uint16_t* src =
+                block + ty * TC_VRAM_W + tx * block_w[k->depth] / TC_BLOCK;
+            for (int y = 0; y < 8; y++, src += TC_VRAM_W) {
+                for (int x = 0; x < 8; x++) {
+                    uint32_t c;
+                    if (k->twin) {
+                        c = Tc_TexelRgba8(
+                            Tc_SampleVram(vram, k, bx * TC_BLOCK + tx + x,
+                                          by * TC_BLOCK + ty + y));
+                    } else if (k->depth == 0) {
+                        c = clut[src[x >> 2] >> ((x & 3) * 4) & 15];
+                    } else if (k->depth == 1) {
+                        c = clut[src[x >> 1] >> ((x & 1) * 8) & 255];
+                    } else {
+                        c = Tc_TexelRgba8(src[x]);
+                    }
+                    seen |= 1u << (c >> 6 & 3);
+                    tile[*at++] = c;
                 }
-                uint16_t c = clut[(cx + index) & 1023];
-                classes |= !c ? 0 : (c & 0x8000) ? TC_HAS_STP : TC_HAS_OPAQUE;
-                dst[Tc_TiledIndex((uint32_t)u, mrow, TC_PAGE_SIZE)] =
-                    Tc_TexelRgba8(c);
             }
         }
-        return classes;
     }
-    for (int v = v0; v < v0 + TC_BLOCK; v++) {
-        const uint32_t mrow = Tc_ImageRow((uint32_t)v, TC_PAGE_SIZE);
-        for (int u = u0; u < u0 + TC_BLOCK; u++) {
-            uint16_t c = Tc_SampleVram(vram, k, u, v);
-            classes |= !c ? 0 : (c & 0x8000) ? TC_HAS_STP : TC_HAS_OPAQUE;
-            dst[Tc_TiledIndex((uint32_t)u, mrow, TC_PAGE_SIZE)] =
-                Tc_TexelRgba8(c);
-        }
-    }
-    return classes;
+    return (seen >> (TC_ALPHA_OPAQUE >> 6) & 1 ? TC_HAS_OPAQUE : 0) |
+           (seen >> (TC_ALPHA_STP >> 6) & 1 ? TC_HAS_STP : 0);
+}
+
+unsigned Tc_DecodeBlock(
+    const uint16_t* vram, const TcKey* k, int bx, int by, uint32_t* dst) {
+    uint32_t clut[256];
+    ExpandClut(vram, k, clut);
+    return DecodeBlock(vram, k, clut, bx, by, dst);
 }
 
 static int AddWrapped(TcRect* out, int n, int x, int y, int w, int h) {
@@ -150,12 +180,24 @@ static int AddWrapped(TcRect* out, int n, int x, int y, int w, int h) {
     return n;
 }
 
-int Tc_KeySources(const TcKey* k, TcRect out[4]) {
-    static const int page_w[] = {64, 128, 256};
-    int n = AddWrapped(out, 0, PageX(k), PageY(k), page_w[k->depth], 256);
+int Tc_KeySources(const TcKey* k, uint64_t blocks, TcRect out[4]) {
+    int bx0 = 0, bx1 = TC_BLOCKS_PER_ROW - 1, by0 = 0, by1 = bx1;
+    if (!k->twin && blocks) { // a texture window can move texels anywhere
+        unsigned columns = 0;
+        by0 = Tc_LowBit(blocks) / TC_BLOCKS_PER_ROW;
+        by1 = Tc_HighBit(blocks) / TC_BLOCKS_PER_ROW;
+        for (int by = by0; by <= by1; by++) {
+            columns |= (unsigned)(blocks >> (by * TC_BLOCKS_PER_ROW)) & 0xFF;
+        }
+        bx0 = Tc_LowBit(columns);
+        bx1 = Tc_HighBit(columns);
+    }
+    const int w = block_w[k->depth];
+    int n = AddWrapped(out, 0, PageX(k) + bx0 * w, PageY(k) + by0 * TC_BLOCK,
+                       (bx1 - bx0 + 1) * w, (by1 - by0 + 1) * TC_BLOCK);
     if (k->depth < 2) {
         n = AddWrapped(out, n, (k->clut & 0x3F) * 16, (k->clut >> 6) & 511,
-                       k->depth ? 256 : 16, 1);
+                       ClutSize(k), 1);
     }
     return n;
 }
@@ -199,22 +241,70 @@ void Tc_NoteWrite(TcCache* c, int x, int y, int w, int h) {
     Tc_ForEachVBlock(x, y, w, h, BumpBlock, &a);
 }
 
-static void MaxBlock(int block, void* arg) {
-    VersionArg* a = arg;
-    if (a->c->block_version[block] > a->v) {
-        a->v = a->c->block_version[block];
+// newest VRAM version among the 16x16 blocks of a rectangle, which may wrap
+// around x = 1024
+static uint32_t RectVersion(const TcCache* c, int x, int y, int w, int h) {
+    uint32_t newest = 0;
+    for (int by = y / TC_VBLOCK; by <= (y + h - 1) / TC_VBLOCK; by++) {
+        const uint32_t* row = &c->block_version[by * TC_VBLOCKS_X];
+        for (int bx = x / TC_VBLOCK; bx <= (x + w - 1) / TC_VBLOCK; bx++) {
+            const uint32_t v = row[bx & (TC_VBLOCKS_X - 1)];
+            newest = v > newest ? v : newest;
+        }
     }
+    return newest;
 }
 
-// newest VRAM version among the blocks the key reads
-static uint32_t SourceVersion(TcCache* c, const TcKey* k) {
-    TcRect r[4];
-    VersionArg a = {c, 0};
-    int n = Tc_KeySources(k, r);
-    for (int i = 0; i < n; i++) {
-        Tc_ForEachVBlock(r[i].x, r[i].y, r[i].w, r[i].h, MaxBlock, &a);
+static uint32_t ClutVersion(const TcCache* c, const TcKey* k) {
+    return k->depth < 2 ? RectVersion(c, (k->clut & 0x3F) * 16,
+                                      (k->clut >> 6) & 511, ClutSize(k), 1)
+                        : 0;
+}
+
+static uint32_t TexelVersion(const TcCache* c, const TcKey* k, int block) {
+    if (k->twin) {
+        return RectVersion(
+            c, PageX(k), PageY(k), block_w[k->depth] * TC_BLOCKS_PER_ROW, 256);
     }
-    return a.v;
+    const int w = block_w[k->depth];
+    return RectVersion(
+        c, PageX(k) + block % TC_BLOCKS_PER_ROW * w,
+        PageY(k) + block / TC_BLOCKS_PER_ROW * TC_BLOCK, w, TC_BLOCK);
+}
+
+static inline uint32_t Mix(uint32_t h, uint32_t v) {
+    h = (h ^ v) * 0x9E3779B1u;
+    return h ^ (h >> 15);
+}
+
+static uint32_t HashClut(const uint16_t* vram, const TcKey* k) {
+    const uint16_t* row = &vram[((k->clut >> 6) & 511) * TC_VRAM_W];
+    const int x = (k->clut & 0x3F) * 16;
+    uint32_t h = 0;
+    for (int i = 0; i < ClutSize(k); i += 2) {
+        h = Mix(
+            h, row[(x + i) & 1023] | (uint32_t)row[(x + i + 1) & 1023] << 16);
+    }
+    return h;
+}
+
+static uint32_t HashTexels(const uint16_t* vram, const TcKey* k, int block) {
+    const int bx = block % TC_BLOCKS_PER_ROW, by = block / TC_BLOCKS_PER_ROW;
+    uint32_t h = 0;
+    if (k->twin) {
+        for (int i = 0; i < TC_BLOCK * TC_BLOCK; i++) {
+            h = Mix(h, Tc_SampleVram(vram, k, bx * TC_BLOCK + i % TC_BLOCK,
+                                     by * TC_BLOCK + i / TC_BLOCK));
+        }
+        return h;
+    }
+    const uint16_t* row = BlockStart(vram, k, bx, by);
+    for (int y = 0; y < TC_BLOCK; y++, row += TC_VRAM_W) {
+        for (int x = 0; x < block_w[k->depth]; x += 2) {
+            h = Mix(h, row[x] | (uint32_t)row[x + 1] << 16);
+        }
+    }
+    return h;
 }
 
 void Tc_BeginFrame(TcCache* c, uint32_t frame) { c->frame = frame; }
@@ -224,87 +314,149 @@ static bool SameKey(const TcKey* a, const TcKey* b) {
            a->twin == b->twin;
 }
 
-static void Reset(TcCache* c, TcEntry* e, const TcKey* key) {
-    e->key = *key;
-    e->valid = true;
-    e->version = c->version;
-    e->decoded = 0;
-    e->classes = 0;
+static unsigned MemoIndex(const TcKey* k) {
+    const unsigned h = k->page * 31u + k->depth * 7u + k->clut * 131u + k->twin;
+    return (h ^ (h >> 7)) % TC_SLOTS;
 }
 
-int Tc_Lookup(TcCache* c, const TcKey* key) {
-    int found = TC_NO_SLOT;
+int Tc_Find(TcCache* c, const TcKey* key) {
+    uint8_t* memo = &c->memo[MemoIndex(key)];
+    if (c->slots[*memo].valid && SameKey(&c->slots[*memo].key, key)) {
+        return *memo;
+    }
     for (int i = 0; i < c->n_slots; i++) {
         if (c->slots[i].valid && SameKey(&c->slots[i].key, key)) {
-            found = i;
-            break;
+            *memo = (uint8_t)i;
+            return i;
         }
     }
-    if (found != TC_NO_SLOT) {
-        TcEntry* e = &c->slots[found];
-        if (SourceVersion(c, key) <= e->version) {
-            c->stats.hits++;
-            return found;
-        }
-        c->stats.invalidations++;
-        if (e->last_frame != c->frame) {
-            Reset(c, e, key); // no pending draw samples it: decode in place
-            c->stats.misses++;
-            return found;
-        }
-        // draws of this frame still sample the old texels: leave them alone
-        e->valid = false;
+    return TC_NO_SLOT;
+}
+
+uint64_t Tc_Stale(TcCache* c, int slot, const TcKey* key, uint64_t need) {
+    if (slot == TC_NO_SLOT) {
+        return need;
     }
-    // a free slot, else the least recently used one no pending draw samples
+    TcEntry* e = &c->slots[slot];
+    if (e->current_version != c->version) {
+        e->current_version = c->version;
+        e->current = 0;
+    }
+    uint64_t check = need & e->decoded & ~e->current;
+    if (check) {
+        const uint32_t clut = ClutVersion(c, key);
+        for (; check; check &= check - 1) {
+            const int b = Tc_LowBit(check);
+            if (clut <= e->version[b] &&
+                TexelVersion(c, key, b) <= e->version[b]) {
+                e->current |= check & -check;
+            }
+        }
+    }
+    return need & ~e->current;
+}
+
+// A slot for a new key: a free one, else the least recently used one, but none
+// that a draw of this frame samples.
+static int TakeSlot(TcCache* c, const TcKey* key) {
     int pick = TC_NO_SLOT;
     for (int i = 0; i < c->n_slots; i++) {
-        TcEntry* e = &c->slots[i];
+        const TcEntry* e = &c->slots[i];
         if (e->last_frame == c->frame && e->last_used) {
             continue;
         }
-        if (!e->valid) {
-            if (pick == TC_NO_SLOT || c->slots[pick].valid) {
-                pick = i;
-            }
-        } else if (
-            pick == TC_NO_SLOT ||
-            (c->slots[pick].valid && e->last_used < c->slots[pick].last_used)) {
+        if (pick == TC_NO_SLOT || (c->slots[pick].valid && !e->valid) ||
+            (c->slots[pick].valid == e->valid &&
+             e->last_used < c->slots[pick].last_used)) {
             pick = i;
         }
     }
-    if (pick == TC_NO_SLOT) {
-        return TC_NO_SLOT;
+    if (pick != TC_NO_SLOT) {
+        TcEntry* e = &c->slots[pick];
+        c->stats.evictions += e->valid;
+        memset(e, 0, sizeof(*e));
+        e->key = *key;
+        e->valid = true;
+        c->memo[MemoIndex(key)] = (uint8_t)pick;
     }
-    if (c->slots[pick].valid) {
-        c->stats.evictions++;
-    }
-    c->stats.misses++;
-    Reset(c, &c->slots[pick], key);
     return pick;
 }
 
-int Tc_Prepare(TcCache* c, int slot, const uint16_t* vram, int u0, int v0,
-               int u1, int v1) {
+int Tc_Refresh(TcCache* c, int slot, const TcKey* key, const uint16_t* vram,
+               uint64_t need, uint64_t stale, uint64_t* written) {
+    uint32_t clut[256];
+    uint32_t hash[TC_BLOCKS];
+    uint64_t change = 0;
+    *written = 0;
+    if (slot == TC_NO_SLOT && (slot = TakeSlot(c, key)) == TC_NO_SLOT) {
+        return TC_NO_SLOT;
+    }
     TcEntry* e = &c->slots[slot];
-    int n = 0;
-    u0 = u0 < 0 ? 0 : u0 > 255 ? 255 : u0;
-    v0 = v0 < 0 ? 0 : v0 > 255 ? 255 : v0;
-    u1 = u1 < 0 ? 0 : u1 > 255 ? 255 : u1;
-    v1 = v1 < 0 ? 0 : v1 > 255 ? 255 : v1;
-    for (int by = v0 / TC_BLOCK; by <= v1 / TC_BLOCK; by++) {
-        for (int bx = u0 / TC_BLOCK; bx <= u1 / TC_BLOCK; bx++) {
-            uint64_t bit = (uint64_t)1 << (by * TC_BLOCKS_PER_ROW + bx);
-            if (e->decoded & bit) {
-                continue;
-            }
-            e->classes |=
-                Tc_DecodeBlock(vram, &e->key, bx, by, c->pixels[slot]);
-            e->decoded |= bit;
-            n++;
+    if (key->depth < 2 && !key->twin &&
+        (!e->clut_version || ClutVersion(c, key) > e->clut_version)) {
+        e->clut_hash = HashClut(vram, key);
+        e->clut_version = c->version;
+    }
+    for (uint64_t left = stale; left; left &= left - 1) {
+        const int b = Tc_LowBit(left);
+        const uint64_t bit = left & -left;
+        hash[b] = Mix(HashTexels(vram, key, b), e->clut_hash);
+        if ((e->decoded & bit) && e->hash[b] == hash[b]) {
+            e->version[b] = c->version;
+            c->stats.unchanged++;
+        } else {
+            change |= bit;
         }
     }
-    c->stats.blocks_decoded += (uint32_t)n;
-    e->last_frame = c->frame;
+    if (e->last_frame == c->frame && (e->sampled & change)) {
+        // draws of this frame still sample the old texels: leave them alone
+        const int moved = TakeSlot(c, key);
+        if (moved == TC_NO_SLOT) {
+            return TC_NO_SLOT;
+        }
+        TcEntry* to = &c->slots[moved];
+        to->clut_hash = e->clut_hash;
+        to->clut_version = e->clut_version;
+        for (uint64_t left = need & ~change; left; left &= left - 1) {
+            const int b = Tc_LowBit(left);
+            hash[b] = e->hash[b];
+        }
+        e->valid = false;
+        e = to;
+        slot = moved;
+        change = need;
+        c->stats.moves++;
+    }
+    if (change && key->depth < 2) {
+        ExpandClut(vram, key, clut);
+    }
+    for (uint64_t left = change; left; left &= left - 1) {
+        const int b = Tc_LowBit(left);
+        e->classes[b] = (uint8_t)DecodeBlock(
+            vram, key, clut, b % TC_BLOCKS_PER_ROW, b / TC_BLOCKS_PER_ROW,
+            c->pixels[slot]);
+        e->hash[b] = hash[b];
+        e->version[b] = c->version;
+        c->stats.blocks_decoded++;
+    }
+    e->decoded |= change;
+    e->current_version = c->version;
+    e->current |= need;
+    *written = change;
+    return slot;
+}
+
+unsigned Tc_Use(TcCache* c, int slot, uint64_t blocks) {
+    TcEntry* e = &c->slots[slot];
+    unsigned classes = 0;
+    if (e->last_frame != c->frame) {
+        e->last_frame = c->frame;
+        e->sampled = 0;
+    }
+    e->sampled |= blocks;
     e->last_used = ++c->clock;
-    return n;
+    for (; blocks; blocks &= blocks - 1) {
+        classes |= e->classes[Tc_LowBit(blocks)];
+    }
+    return classes;
 }

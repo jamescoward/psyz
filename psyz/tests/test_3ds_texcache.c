@@ -219,7 +219,7 @@ ZTEST(tex3ds, key_sources_split_at_the_vram_edge) {
     TcRect r[4];
     // 8-bit page 15: x 960, 128 halfwords wide
     TcKey k = Tc_MakeKey(0x0080 | 0x0F, (5 << 6) | 63, 0);
-    zassert_s32_eq(4, Tc_KeySources(&k, r));
+    zassert_s32_eq(4, Tc_KeySources(&k, ~0ull, r));
     zexpect_s32_eq(960, r[0].x);
     zexpect_s32_eq(64, r[0].w);
     zexpect_s32_eq(0, r[1].x);
@@ -233,10 +233,16 @@ ZTEST(tex3ds, key_sources_split_at_the_vram_edge) {
     zexpect_s32_eq(240, r[3].w);
     // 4-bit page 0 at y 256: one page rect, one CLUT rect
     k = Tc_MakeKey(0x10, 0, 0);
-    zassert_s32_eq(2, Tc_KeySources(&k, r));
+    zassert_s32_eq(2, Tc_KeySources(&k, ~0ull, r));
     zexpect_s32_eq(256, r[0].y);
     zexpect_s32_eq(64, r[0].w);
     zexpect_s32_eq(16, r[1].w);
+    // blocks (2, 1) and (3, 4) only: 8 halfwords for each column
+    zassert_s32_eq(2, Tc_KeySources(&k, 1ull << 10 | 1ull << 35, r));
+    zexpect_s32_eq(16, r[0].x);
+    zexpect_s32_eq(16, r[0].w);
+    zexpect_s32_eq(256 + 32, r[0].y);
+    zexpect_s32_eq(4 * 32, r[0].h);
 }
 
 // ===== cache =====
@@ -257,71 +263,116 @@ static void InitCache(void) {
     Tc_BeginFrame(&cache, 1);
 }
 
-ZTEST(tex3ds, cache_hits_and_decodes_lazily) {
+// What a draw does with the blocks it samples. Returns the slot, and in
+// written the number of blocks decoded.
+static int written;
+static int Sample(const uint16_t* vram, const TcKey* k, uint64_t need) {
+    uint64_t blocks = 0;
+    int slot = Tc_Find(&cache, k);
+    uint64_t stale = Tc_Stale(&cache, slot, k, need);
+    if (stale) {
+        slot = Tc_Refresh(&cache, slot, k, vram, need, stale, &blocks);
+    }
+    for (written = 0; blocks; blocks &= blocks - 1) {
+        written++;
+    }
+    if (slot != TC_NO_SLOT) {
+        Tc_Use(&cache, slot, need);
+    }
+    return slot;
+}
+
+#define ALL_BLOCKS (~(uint64_t)0)
+
+ZTEST(tex3ds, cache_decodes_lazily) {
     uint16_t* vram = NewVram();
     InitCache();
     TcKey k = Tc_MakeKey(0x0080 | 0x03, (480 << 6) | 2, 0);
-    int slot = Tc_Lookup(&cache, &k);
+    int slot = Sample(vram, &k, 1);
     zassert_s32_ne(TC_NO_SLOT, slot);
-    zexpect_u32_eq(1, cache.stats.misses);
-    zexpect_s32_eq(1, Tc_Prepare(&cache, slot, vram, 0, 0, 31, 31));
-    zexpect_s32_eq(0, Tc_Prepare(&cache, slot, vram, 4, 4, 20, 20));
-    zexpect_s32_eq(slot, Tc_Lookup(&cache, &k));
-    zexpect_u32_eq(1, cache.stats.hits);
-    zexpect_s32_eq(63, Tc_Prepare(&cache, slot, vram, 0, 0, 255, 255));
-    zexpect_u32_eq(64, cache.stats.blocks_decoded);
+    zexpect_s32_eq(1, written);
+    zexpect_s32_eq(slot, Sample(vram, &k, 1));
+    zexpect_s32_eq(0, written);
+    zexpect_s32_eq(slot, Sample(vram, &k, ALL_BLOCKS));
+    zexpect_s32_eq(63, written);
     // another CLUT is another texture
     TcKey k2 = Tc_MakeKey(0x0080 | 0x03, (481 << 6) | 2, 0);
-    zexpect_s32_ne(slot, Tc_Lookup(&cache, &k2));
+    zexpect_s32_eq(TC_NO_SLOT, Tc_Find(&cache, &k2));
+    zexpect_s32_ne(slot, Sample(vram, &k2, 1));
     free(vram);
 }
 
-ZTEST(tex3ds, writes_invalidate_what_they_touch) {
+ZTEST(tex3ds, only_blocks_that_changed_are_decoded) {
     uint16_t* vram = NewVram();
     InitCache();
     // 4-bit page 1 (x 64-127, y 0-255), CLUT at (32, 300)
     TcKey k = Tc_MakeKey(0x01, (300 << 6) | 2, 0);
-    int slot = Tc_Lookup(&cache, &k);
-    Tc_Prepare(&cache, slot, vram, 0, 0, 255, 255);
-    Tc_BeginFrame(&cache, 2);
+    int slot = Sample(vram, &k, ALL_BLOCKS);
 
-    // elsewhere: still a hit
+    // elsewhere: nothing to look at
+    Tc_BeginFrame(&cache, 2);
     Tc_NoteWrite(&cache, 512, 0, 64, 64);
     Tc_NoteWrite(&cache, 0, 320, 64, 1);
-    zexpect_s32_eq(slot, Tc_Lookup(&cache, &k));
-    zexpect_u32_eq(0, cache.stats.invalidations);
+    zexpect_u32_eq(0, (uint32_t)Tc_Stale(&cache, slot, &k, ALL_BLOCKS));
 
-    // into the page: decoded again, in place since no draw of this frame
-    // samples it
+    // the same texels again: looked at, and kept
     Tc_NoteWrite(&cache, 100, 200, 4, 4);
-    zexpect_s32_eq(slot, Tc_Lookup(&cache, &k));
-    zexpect_u32_eq(1, cache.stats.invalidations);
-    zexpect_u32_eq(0, (uint32_t)cache.slots[slot].decoded);
-    Tc_Prepare(&cache, slot, vram, 0, 0, 255, 255);
+    zexpect_s32_eq(slot, Sample(vram, &k, ALL_BLOCKS));
+    zexpect_s32_eq(0, written);
+    zexpect_u32_ne(0, cache.stats.unchanged);
 
-    // into the CLUT row
+    // another texel: its block only, in place
     Tc_BeginFrame(&cache, 3);
+    vram[200 * TC_VRAM_W + 100] ^= 0x0100;
+    Tc_NoteWrite(&cache, 100, 200, 1, 1);
+    zexpect_s32_eq(slot, Sample(vram, &k, ALL_BLOCKS));
+    zexpect_s32_eq(1, written);
+
+    // another colour: every block
+    Tc_BeginFrame(&cache, 4);
+    vram[300 * TC_VRAM_W + 40] ^= 0x0100;
     Tc_NoteWrite(&cache, 40, 300, 1, 1);
-    zexpect_s32_eq(slot, Tc_Lookup(&cache, &k));
-    zexpect_u32_eq(2, cache.stats.invalidations);
+    zexpect_s32_eq(slot, Sample(vram, &k, ALL_BLOCKS));
+    zexpect_s32_eq(64, written);
     free(vram);
 }
 
-ZTEST(tex3ds, stale_pages_sampled_this_frame_move) {
+ZTEST(tex3ds, a_texture_window_reads_the_whole_page) {
+    uint16_t* vram = NewVram();
+    InitCache();
+    // 15-bit page 4 (x 256-511); every u shows columns 128 to 135
+    TcKey k = Tc_MakeKey(0x100 | 0x04, 0, 0x1F | 0x10 << 10);
+    int slot = Sample(vram, &k, 1);
+    Tc_BeginFrame(&cache, 2);
+    vram[256 + 130] ^= 0x0100;
+    Tc_NoteWrite(&cache, 256 + 130, 0, 1, 1);
+    zexpect_s32_eq(slot, Sample(vram, &k, 1));
+    zexpect_s32_eq(1, written);
+    free(vram);
+}
+
+ZTEST(tex3ds, texels_sampled_this_frame_stay) {
     uint16_t* vram = NewVram();
     InitCache();
     TcKey k = Tc_MakeKey(0x100 | 0x04, 0, 0);
-    int slot = Tc_Lookup(&cache, &k);
-    Tc_Prepare(&cache, slot, vram, 0, 0, 255, 255);
-    // a draw of this frame samples the slot, then the page changes: the
-    // decoded texels must stay for that draw
-    Tc_NoteWrite(&cache, 256, 0, 8, 8);
-    int moved = Tc_Lookup(&cache, &k);
+    int slot = Sample(vram, &k, 1);
+    // a block that no draw of this frame samples changes in place
+    zexpect_s32_eq(slot, Sample(vram, &k, 2));
+    Tc_BeginFrame(&cache, 2);
+    zexpect_s32_eq(slot, Sample(vram, &k, 1));
+    vram[256 + 32] ^= 0x0100;
+    Tc_NoteWrite(&cache, 256 + 32, 0, 1, 1);
+    zexpect_s32_eq(slot, Sample(vram, &k, 2));
+    zexpect_s32_eq(1, written);
+    // one that a draw samples must stay for it: the page moves
+    vram[256] ^= 0x0100;
+    Tc_NoteWrite(&cache, 256, 0, 1, 1);
+    int moved = Sample(vram, &k, 3);
     zassert_s32_ne(TC_NO_SLOT, moved);
     zexpect_s32_ne(slot, moved);
+    zexpect_s32_eq(2, written);
     zexpect_s32_eq(0, cache.slots[slot].valid);
-    zexpect_s32_eq(1, cache.slots[moved].valid);
-    zexpect_s32_eq(moved, Tc_Lookup(&cache, &k));
+    zexpect_s32_eq(moved, Tc_Find(&cache, &k));
     free(vram);
 }
 
@@ -330,16 +381,13 @@ ZTEST(tex3ds, busy_cache_asks_for_a_new_frame) {
     InitCache();
     for (int i = 0; i < TC_SLOTS; i++) {
         TcKey k = Tc_MakeKey(0x80 | 0x01, (uint16_t)(i << 6), 0);
-        int slot = Tc_Lookup(&cache, &k);
-        zassert_s32_ne(TC_NO_SLOT, slot);
-        Tc_Prepare(&cache, slot, vram, 0, 0, 0, 0);
+        zassert_s32_ne(TC_NO_SLOT, Sample(vram, &k, 1));
     }
     TcKey extra = Tc_MakeKey(0x80 | 0x01, (uint16_t)(400 << 6), 0);
-    zexpect_s32_eq(TC_NO_SLOT, Tc_Lookup(&cache, &extra));
+    zexpect_s32_eq(TC_NO_SLOT, Sample(vram, &extra, 1));
     // once the GPU finished the frame, the least recently used slot goes
     Tc_BeginFrame(&cache, 2);
-    int slot = Tc_Lookup(&cache, &extra);
-    zexpect_s32_eq(0, slot);
+    zexpect_s32_eq(0, Sample(vram, &extra, 1));
     zexpect_u32_eq(1, cache.stats.evictions);
     free(vram);
 }
