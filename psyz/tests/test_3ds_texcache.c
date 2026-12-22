@@ -392,21 +392,42 @@ ZTEST(tex3ds, busy_cache_asks_for_a_new_frame) {
     free(vram);
 }
 
-ZTEST(tex3ds, for_each_vblock_clips) {
-    int count = 0;
-    // counted through Tc_NoteWrite: every touched block gets the new version
+ZTEST(tex3ds, writes_count_where_textures_are_read) {
+    uint16_t* vram = NewVram();
     InitCache();
-    Tc_NoteWrite(&cache, -10, -10, 20, 20);    // block 0 only
-    Tc_NoteWrite(&cache, 1020, 508, 100, 100); // the last block only
-    for (int i = 0; i < TC_VBLOCKS; i++) {
-        count += cache.block_version[i] != 0;
-    }
-    zexpect_s32_eq(2, count);
-    zexpect_u32_eq(1, cache.block_version[0]);
-    zexpect_u32_eq(2, cache.block_version[TC_VBLOCKS - 1]);
-    Tc_NoteWrite(&cache, TC_VBLOCK - 1, TC_VBLOCK - 1, 2, 2); // four blocks
-    zexpect_u32_eq(3, cache.block_version[0]);
-    zexpect_u32_eq(3, cache.block_version[1]);
-    zexpect_u32_eq(3, cache.block_version[TC_VBLOCKS_X]);
-    zexpect_u32_eq(3, cache.block_version[TC_VBLOCKS_X + 1]);
+    // nothing is a source yet
+    Tc_NoteWrite(&cache, 0, 0, TC_VRAM_W, TC_VRAM_H);
+    zexpect_u32_eq(0, cache.version);
+    // the last block of the 4-bit page at (960, 256) and its CLUT at (0, 0)
+    TcKey k = Tc_MakeKey(0x1F, 0, 0);
+    Sample(vram, &k, 1ull << 63);
+    Tc_NoteWrite(&cache, -10, -10, 10, 20);  // outside VRAM
+    Tc_NoteWrite(&cache, 960, 256, 48, 256); // the page's other blocks
+    Tc_NoteWrite(&cache, 16, 0, 16, 16);     // beside the CLUT
+    zexpect_u32_eq(0, cache.version);
+    Tc_NoteWrite(&cache, 1020, 508, 100, 100);
+    zexpect_u32_eq(1, cache.version);
+    zexpect_u32_eq(1, cache.block_version[TC_VBLOCKS - 1]);
+    Tc_NoteWrite(&cache, -10, -10, 20, 20);
+    zexpect_u32_eq(2, cache.block_version[0]);
+    free(vram);
+}
+
+ZTEST(tex3ds, unused_pages_are_dropped) {
+    uint16_t* vram = NewVram();
+    InitCache();
+    TcKey old = Tc_MakeKey(0x100 | 0x04, 0, 0);
+    TcKey used = Tc_MakeKey(0x100 | 0x08, 0, 0);
+    Sample(vram, &old, 1);
+    Tc_BeginFrame(&cache, TC_TRIM_FRAMES);
+    Sample(vram, &used, 1);
+    zexpect_s32_ne(TC_NO_SLOT, Tc_Find(&cache, &old));
+    Tc_BeginFrame(&cache, 2 * TC_TRIM_FRAMES);
+    zexpect_s32_eq(TC_NO_SLOT, Tc_Find(&cache, &old));
+    zexpect_s32_ne(TC_NO_SLOT, Tc_Find(&cache, &used));
+    Tc_NoteWrite(&cache, 256, 0, 16, 16);
+    zexpect_u32_eq(0, cache.version);
+    Tc_NoteWrite(&cache, 512, 0, 16, 16);
+    zexpect_u32_eq(1, cache.version);
+    free(vram);
 }

@@ -106,6 +106,14 @@ typedef struct {
     bool check_mask;
     bool linear; // bilinear filtering (presenting)
 } DrawState;
+_Static_assert(sizeof(DrawState) == sizeof(u64), "SameState compares a u64");
+
+static inline bool SameState(const DrawState* a, const DrawState* b) {
+    u64 x, y;
+    memcpy(&x, a, sizeof(x));
+    memcpy(&y, b, sizeof(y));
+    return x == y;
+}
 
 static bool is_init;
 static shaderProgram_s program;
@@ -142,6 +150,7 @@ static int vused, batch_first;
 static int vcap;
 
 static bool frame_open;
+static bool cmdbuf_low; // the command buffer is nearly full
 static u32 frame_id = 1;
 static DrawState cur_state;
 static bool state_valid;
@@ -204,6 +213,7 @@ static void FlushBatch(void) {
     int n = vused - batch_first;
     if (n > 0) {
         C3D_DrawArrays(GPU_TRIANGLES, batch_first, n);
+        cmdbuf_low = C3D_GetCmdBufUsage() >= 0.9f;
         fs.draw_calls++;
         fs.vertices += (u32)n;
     }
@@ -231,6 +241,7 @@ static void BeginFrame(void) {
     frame_open = true;
     frame_id++;
     Tc_BeginFrame(&tc, frame_id);
+    cmdbuf_low = false;
     vused = batch_first = 0;
     stage_x = stage_y = 0;
     C3D_FrameDrawOn(vram_rt); // also resets the viewport and the scissor
@@ -270,7 +281,7 @@ static void SyncGpu(void) { EndFrame(); }
 // Room for n more vertices in this frame, else submit it and start another.
 static void Reserve(int n) {
     BeginFrame();
-    if (vused + n <= vcap && C3D_GetCmdBufUsage() < 0.9f) {
+    if (vused + n <= vcap && !cmdbuf_low) {
         return;
     }
     fs.forced_flushes++;
@@ -552,7 +563,7 @@ static void ApplyTexEnv(const DrawState* s) {
 }
 
 static void ApplyState(const DrawState* s) {
-    if (state_valid && !memcmp(s, &cur_state, sizeof(*s))) {
+    if (state_valid && SameState(s, &cur_state)) {
         return;
     }
     FlushBatch();
@@ -802,6 +813,49 @@ static int PrepareTexture(
     return slot;
 }
 
+// The pages looked up last. While nothing wrote into a texture's source in the
+// same frame, the blocks in ready need no other check.
+static struct {
+    u16 tpage, clut;
+    u32 twin, version, frame;
+    int slot;
+    u64 ready;
+} recent[16];
+
+// PrepareTexture for a primitive's page and CLUT words.
+static int FindTexture(
+    u16 tpage, u16 clut, int u0, int v0, int u1, int v1, unsigned* classes) {
+    const u64 need = BlockMask(u0, v0, u1, v1);
+    const unsigned i = (clut ^ (clut >> 6) ^ tpage) % LENU(recent);
+    const bool same = recent[i].tpage == tpage && recent[i].clut == clut &&
+                      recent[i].twin == twin && recent[i].frame == frame_id &&
+                      recent[i].version == tc.version;
+    if (same && !(need & ~recent[i].ready)) {
+        const u8* of_block = tc.slots[recent[i].slot].classes;
+        unsigned found = 0;
+        for (u64 left = need; left; left &= left - 1) {
+            found |= of_block[Tc_LowBit(left)];
+        }
+        *classes = found;
+        tc.stats.hits++;
+        return recent[i].slot;
+    }
+    const TcKey key = Tc_MakeKey(tpage, clut, twin);
+    const int slot = PrepareTexture(&key, u0, v0, u1, v1, classes);
+    // the frame is another one if it had to flush
+    recent[i].ready =
+        same && recent[i].frame == frame_id && recent[i].slot == slot
+            ? recent[i].ready | need
+            : need;
+    recent[i].tpage = tpage;
+    recent[i].clut = clut;
+    recent[i].twin = twin;
+    recent[i].version = tc.version;
+    recent[i].frame = slot == TC_NO_SLOT ? 0 : frame_id;
+    recent[i].slot = slot;
+    return slot;
+}
+
 // ===== primitive output =====
 
 static inline int Sign11(int value) {
@@ -841,6 +895,8 @@ static inline Vtx MakeVtx(const PVert* p, bool poly, u8 a) {
 // texture plane moves back by its gradient times that offset, plus 1/16
 // texel so that the sample sits just above the exact texel. Results in
 // 1/SUBUV texels.
+static inline int Round(float x) { return (int)(x + (x < 0 ? -0.5f : 0.5f)); }
+
 static void UvShift(
     const PVert* a, const PVert* b, const PVert* c, int* du, int* dv) {
     const float bx = (float)(b->x - a->x), by = (float)(b->y - a->y);
@@ -853,16 +909,17 @@ static void UvShift(
     const float bu = (float)(b->u - a->u), cu = (float)(c->u - a->u);
     const float bv = (float)(b->v - a->v), cv = (float)(c->v - a->v);
     // the plane's gradients through the three vertices
-    const float gux = (bu * cy - cu * by) / det;
-    const float guy = (cu * bx - bu * cx) / det;
-    const float gvx = (bv * cy - cv * by) / det;
-    const float gvy = (cv * bx - bv * cx) / det;
+    const float inv = 1.0f / det;
+    const float gux = (bu * cy - cu * by) * inv;
+    const float guy = (cu * bx - bu * cx) * inv;
+    const float gvx = (bv * cy - cv * by) * inv;
+    const float gvy = (cv * bx - bv * cx) * inv;
     // where the centre samples, from the corner, in 1/SUBUV texels per texel
     // per pixel
     const float ox = (float)(SUBPX / 2 - POLY_BIAS_X) * SUBUV / SUBPX;
     const float oy = (float)(SUBPX / 2 - POLY_BIAS_Y) * SUBUV / SUBPX;
-    *du -= (int)lrintf(gux * ox + guy * oy);
-    *dv -= (int)lrintf(gvx * ox + gvy * oy);
+    *du -= Round(gux * ox + guy * oy);
+    *dv -= Round(gvx * ox + gvy * oy);
 }
 
 // The colour that modulates a texture. The PS1 cuts texel * colour / 128 down
@@ -988,115 +1045,131 @@ static void UploadStale(int x0, int y0, int x1, int y1) {
     }
 }
 
-// Emits triangles (a, b, c) for n vertices of p (3 or 4) under every pass the
-// primitive needs. The vertices are clipped to s16 range by the caller. poly:
-// fill as a polygon (see SUBPX), else sample at pixel centres (lines).
-static void EmitPolygon(const PVert* p, int n, bool poly, bool textured,
-                        bool raw, bool semi, bool dither, u16 tpage, u16 clut) {
-    int x0 = p[0].x, x1 = p[0].x, y0 = p[0].y, y1 = p[0].y;
-    int u0 = p[0].u, u1 = p[0].u, v0 = p[0].v, v1 = p[0].v;
-    for (int i = 1; i < n; i++) {
-        x0 = MIN(x0, p[i].x);
-        x1 = MAX(x1, p[i].x);
-        y0 = MIN(y0, p[i].y);
-        y1 = MAX(y1, p[i].y);
-        u0 = MIN(u0, p[i].u);
-        u1 = MAX(u1, p[i].u);
-        v0 = MIN(v0, p[i].v);
-        v1 = MAX(v1, p[i].v);
+// What a primitive is, apart from its vertices.
+typedef struct {
+    bool textured, raw, semi, dither;
+    u16 tpage, clut;
+    // pixels it may touch and texels it samples, inclusive; the texels may
+    // lie outside 0 to 255, where they wrap
+    int x0, y0, x1, y1;
+    int u0, v0, u1, v1;
+} Prim;
+
+// Gets everything ready for up to 6 vertices of the primitive: room, its
+// texture, and the VRAM blocks it draws over. Returns the number of passes it
+// needs, 0 when nothing of it is drawn.
+static int BeginPrim(const Prim* m, DrawState passes[2]) {
+    int x0 = m->x0, y0 = m->y0, x1 = m->x1, y1 = m->y1;
+    if (!ClipToArea(&x0, &y0, &x1, &y1)) {
+        return 0;
     }
-    int cx0 = x0, cy0 = y0, cx1 = x1, cy1 = y1;
-    if (!ClipToArea(&cx0, &cy0, &cx1, &cy1)) {
-        return; // nothing of it is drawn
-    }
-    UploadStale(cx0, cy0, cx1, cy1);
+    UploadStale(x0, y0, x1, y1);
     DrawState s = {0};
     s.tex = TEX_NONE;
-    s.blend = semi ? (u8)BlendOf(tpage >> 5) : BLEND_NONE;
+    s.blend = m->semi ? (u8)BlendOf(m->tpage >> 5) : BLEND_NONE;
     s.pass = PASS_ALL;
-    s.raw = raw;
-    s.dither = dither;
+    s.raw = m->raw;
+    s.dither = m->dither;
     s.set_mask = mask_set;
     s.check_mask = mask_check;
-    // a semi-transparent textured primitive draws its texels without the
-    // STP bit opaque and blends the others: one pass for each class present
-    DrawState passes[2];
-    int n_passes = 1;
-    passes[0] = s;
-    const int tris = n == 4 ? 2 : 1;
-    PVert modulated[4];
-    if (textured && !raw) {
-        for (int i = 0; i < n; i++) {
-            modulated[i] = p[i];
-            modulated[i].r = ModulateColor(p[i].r);
-            modulated[i].g = ModulateColor(p[i].g);
-            modulated[i].b = ModulateColor(p[i].b);
-        }
-        p = modulated;
-    }
-    // Room first: a flush after PrepareTexture would start a frame in which
-    // the slot is not marked as sampled, and could be given away. Flushes
-    // inside PrepareTexture leave a new frame with plenty of room.
-    Reserve(tris * 3 * 2);
-    if (textured) {
-        TcKey key = Tc_MakeKey(tpage, clut, twin);
-        // UVs past 255 wrap: decode the whole width or height then
-        if (u1 > 255 || u0 < 0) {
-            u0 = 0;
-            u1 = 255;
-        }
-        if (v1 > 255 || v0 < 0) {
-            v0 = 0;
-            v1 = 255;
-        }
+    int n = 1;
+    // Room first: a flush after FindTexture would start a frame in which the
+    // slot is not marked as sampled, and could be given away. Flushes inside
+    // FindTexture leave a new frame with plenty of room.
+    Reserve(6 * 2);
+    if (m->textured) {
+        // UVs outside 0 to 255 wrap: decode the whole width or height then
+        const bool wrap_u = m->u0 < 0 || m->u1 > 255;
+        const bool wrap_v = m->v0 < 0 || m->v1 > 255;
         unsigned classes;
-        int slot = PrepareTexture(&key, u0, v0, u1, v1, &classes);
-        if (slot == TC_NO_SLOT) {
-            return;
-        }
-        if (!classes) {
-            return; // every texel is transparent
+        const int slot = FindTexture(
+            m->tpage, m->clut, wrap_u ? 0 : m->u0, wrap_v ? 0 : m->v0,
+            wrap_u ? 255 : m->u1, wrap_v ? 255 : m->v1, &classes);
+        if (slot == TC_NO_SLOT || !classes) {
+            return 0; // no classes: every texel is transparent
         }
         s.tex = (s8)slot;
-        if (!semi) {
+        if (!m->semi) {
             s.pass = PASS_OPAQUE;
-            passes[0] = s;
+        } else if (classes == TC_HAS_STP) {
+            s.pass = PASS_STP;
         } else {
-            n_passes = 0;
-            if (classes & TC_HAS_OPAQUE) {
-                passes[n_passes] = s;
-                passes[n_passes].pass = PASS_NOSTP;
-                passes[n_passes++].blend = BLEND_NONE;
-            }
+            // its texels without the STP bit are opaque, and the others
+            // blend: one pass for each class present
             if (classes & TC_HAS_STP) {
-                passes[n_passes] = s;
-                passes[n_passes++].pass = PASS_STP;
+                passes[1] = s;
+                passes[1].pass = PASS_STP;
+                n = 2;
             }
+            s.pass = PASS_NOSTP;
+            s.blend = BLEND_NONE;
         }
     }
+    passes[0] = s;
     ApplyScissor();
-    NoteGpuWrite(x0, y0, x1, y1); // whole pixels the vertices span
-    const u8 alpha = TC_ALPHA_OPAQUE;
-    for (int pass = 0; pass < n_passes; pass++) {
-        ApplyState(&passes[pass]);
-        Vtx* out = &varena[vused];
-        int du = 0, dv = 0;
-        if (textured) {
-            UvShift(&p[0], &p[1], &p[2], &du, &dv);
-        }
-        out[0] = MakeVtxUv(&p[0], poly, alpha, du, dv);
-        out[1] = MakeVtxUv(&p[1], poly, alpha, du, dv);
-        out[2] = MakeVtxUv(&p[2], poly, alpha, du, dv);
-        if (n == 4) {
-            if (textured) {
-                UvShift(&p[1], &p[3], &p[2], &du, &dv);
-            }
-            out[3] = MakeVtxUv(&p[1], poly, alpha, du, dv);
-            out[4] = MakeVtxUv(&p[3], poly, alpha, du, dv);
-            out[5] = MakeVtxUv(&p[2], poly, alpha, du, dv);
-        }
-        vused += tris * 3;
+    NoteGpuWrite(x0, y0, x1, y1);
+    return n;
+}
+
+// Draws the count vertices already written at varena[vused] in every pass.
+static void EndPrim(const DrawState* passes, int n, int count) {
+    // changing the state draws what came before: not these vertices
+    ApplyState(&passes[0]);
+    vused += count;
+    if (n == 2) {
+        ApplyState(&passes[1]);
+        memcpy(&varena[vused], &varena[vused - count],
+               (size_t)count * sizeof(Vtx));
+        vused += count;
     }
+}
+
+// Emits triangles (a, b, c) for n vertices of p (3 or 4). The vertices are
+// clipped to s16 range by the caller. poly: fill as a polygon (see SUBPX), else
+// sample at pixel centres (lines).
+static void EmitPolygon(PVert* p, int n, bool poly, bool textured, bool raw,
+                        bool semi, bool dither, u16 tpage, u16 clut) {
+    Prim m = {textured, raw,    semi,   dither, tpage,  clut,   p[0].x,
+              p[0].y,   p[0].x, p[0].y, p[0].u, p[0].v, p[0].u, p[0].v};
+    for (int i = 1; i < n; i++) {
+        // whole pixels the vertices span
+        m.x0 = MIN(m.x0, p[i].x);
+        m.x1 = MAX(m.x1, p[i].x);
+        m.y0 = MIN(m.y0, p[i].y);
+        m.y1 = MAX(m.y1, p[i].y);
+        m.u0 = MIN(m.u0, p[i].u);
+        m.u1 = MAX(m.u1, p[i].u);
+        m.v0 = MIN(m.v0, p[i].v);
+        m.v1 = MAX(m.v1, p[i].v);
+    }
+    DrawState passes[2];
+    const int n_passes = BeginPrim(&m, passes);
+    if (!n_passes) {
+        return;
+    }
+    int du = 0, dv = 0;
+    if (textured) {
+        for (int i = 0; i < n && !raw; i++) {
+            p[i].r = ModulateColor(p[i].r);
+            p[i].g = ModulateColor(p[i].g);
+            p[i].b = ModulateColor(p[i].b);
+        }
+        UvShift(&p[0], &p[1], &p[2], &du, &dv);
+    }
+    const u8 alpha = TC_ALPHA_OPAQUE;
+    Vtx* out = &varena[vused];
+    out[0] = MakeVtxUv(&p[0], poly, alpha, du, dv);
+    out[1] = MakeVtxUv(&p[1], poly, alpha, du, dv);
+    out[2] = MakeVtxUv(&p[2], poly, alpha, du, dv);
+    if (n == 4) {
+        if (textured) {
+            UvShift(&p[1], &p[3], &p[2], &du, &dv);
+        }
+        out[3] = MakeVtxUv(&p[1], poly, alpha, du, dv);
+        out[4] = MakeVtxUv(&p[3], poly, alpha, du, dv);
+        out[5] = MakeVtxUv(&p[2], poly, alpha, du, dv);
+    }
+    EndPrim(passes, n_passes, n == 4 ? 6 : 3);
 }
 
 static PVert VertexXY(u32 word, u32 color) {
@@ -1278,17 +1351,38 @@ static int PushRect(u_long* words, int max_len, int code) {
     if (w <= 0 || h <= 0) {
         return at;
     }
-    PVert q[4] = {o, o, o, o};
-    q[1].x += w;
-    q[1].u += w;
-    q[2].y += h;
-    q[2].v += h;
-    q[3].x += w;
-    q[3].u += w;
-    q[3].y += h;
-    q[3].v += h;
     // sprites are not dithered (sdl3_software.c's RasterSprite)
-    EmitPolygon(q, 4, true, textured, raw, semi, false, cur_tpage, clut);
+    const Prim m = {textured, raw, semi,        false,       cur_tpage,
+                    clut,     o.x, o.y,         o.x + w - 1, o.y + h - 1,
+                    o.u,      o.v, o.u + w - 1, o.v + h - 1};
+    DrawState passes[2];
+    const int n_passes = BeginPrim(&m, passes);
+    if (!n_passes) {
+        return at;
+    }
+    if (textured && !raw) {
+        o.r = ModulateColor(o.r);
+        o.g = ModulateColor(o.g);
+        o.b = ModulateColor(o.b);
+    }
+    // what UvShift gives for one texel a pixel
+    const int du = textured ? 1 - (SUBPX / 2 - POLY_BIAS_X) : 0;
+    const int dv = textured ? 1 - (SUBPX / 2 - POLY_BIAS_Y) : 0;
+    const Vtx a = MakeVtxUv(&o, true, TC_ALPHA_OPAQUE, du, dv);
+    Vtx b = a, c = a, d;
+    b.x = (s16)MIN(a.x + w * SUBPX, 32767);
+    b.u = (s16)(a.u + w * SUBUV);
+    c.y = (s16)MIN(a.y + h * SUBPX, 32767);
+    c.v = (s16)(a.v + h * SUBUV);
+    d = b;
+    d.y = c.y;
+    d.v = c.v;
+    Vtx* out = &varena[vused];
+    out[0] = a;
+    out[1] = out[3] = b;
+    out[2] = out[5] = c;
+    out[4] = d;
+    EndPrim(passes, n_passes, 6);
     return at;
 }
 

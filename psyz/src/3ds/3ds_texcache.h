@@ -179,10 +179,6 @@ int Tc_KeySources(const TcKey* key, uint64_t blocks, TcRect out[4]);
 #define TC_VBLOCKS_Y (TC_VRAM_H / TC_VBLOCK)
 #define TC_VBLOCKS (TC_VBLOCKS_X * TC_VBLOCKS_Y)
 
-// Calls fn for every block the rectangle touches (clipped to VRAM).
-void Tc_ForEachVBlock(
-    int x, int y, int w, int h, void (*fn)(int block, void* arg), void* arg);
-
 // ===== cache =====
 
 // At most this many cached pages; Tc_Init takes how many there really are.
@@ -216,7 +212,10 @@ typedef struct {
     int n_slots;                // slots in use, up to TC_SLOTS
     uint32_t* pixels[TC_SLOTS]; // tiled 256x256 RGBA8 surface of each slot
     uint32_t block_version[TC_VBLOCKS];
-    uint32_t version; // bumped by every VRAM write
+    uint32_t version; // bumped by every VRAM write into a source
+    // One bit for each 16x16 block of VRAM that cached texels were decoded
+    // from. Writes anywhere else, as into a framebuffer, change nothing here.
+    uint64_t source[TC_VBLOCKS_Y];
     uint32_t clock;
     uint32_t frame; // GPU frame being built: its draws are not executed yet
     uint8_t memo[TC_SLOTS]; // slot each key was last found in, by key hash
@@ -237,7 +236,10 @@ void Tc_Init(TcCache* c, uint32_t* const pixels[TC_SLOTS], int n_slots);
 void Tc_NoteWrite(TcCache* c, int x, int y, int w, int h);
 
 // A new GPU frame starts: the GPU has finished every draw of earlier frames,
-// so their textures may be overwritten.
+// so their textures may be overwritten. Every TC_TRIM_FRAMES frames, pages that
+// were not sampled since the last time are dropped, and what only they were
+// decoded from is no longer a source.
+#define TC_TRIM_FRAMES 256
 void Tc_BeginFrame(TcCache* c, uint32_t frame);
 
 // No slot.
