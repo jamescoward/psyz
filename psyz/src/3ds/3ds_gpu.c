@@ -69,9 +69,10 @@
 #define POLY_BIAS_X 6
 #define POLY_BIAS_Y 7
 
-// What a texture coordinate is moved by so that the GPU, which resolves about
-// 1/128 of a texel, never samples just under a whole one. See UvShift.
-#define UV_EPS (1.0f / 64)
+// Where a pixel's texel is from its texture coordinates: half a texel in, as on
+// the PS1, and a little more so that the GPU, which resolves about 1/128 of a
+// texel, never samples just under a whole one. See UvShift.
+#define UV_START (0.5f + 1.0f / 64)
 
 typedef struct {
     s16 x, y;
@@ -945,19 +946,16 @@ static inline Vtx MakeVtx(const PVert* p, bool poly, u8 a) {
     return MakeVtxUv(p, poly, a, 0, 0);
 }
 
-// The PS1 interpolates texture coordinates at the pixel's top-left corner,
-// exactly. The PICA200 samples the pixel centre, which POLY_BIAS_X/Y put
-// right of and below the corner. That is harmless while u and v grow with x
-// and y, but a mirrored primitive (u falling as x grows) would then sample
-// just under the integer texel and land one texel off. So the triangle's
-// texture plane moves back by its gradient times that offset, plus UV_EPS so
-// that the sample sits just above the exact texel. Results in texels.
+// The PS1 interpolates texture coordinates at the pixel's top-left corner. The
+// PICA200 samples the pixel centre, which POLY_BIAS_X/Y put right of and below
+// the corner: the triangle's texture plane moves back by its gradient times
+// that offset, then on by UV_START. Results in texels.
 static void UvShift(
     const PVert* a, const PVert* b, const PVert* c, float* du, float* dv) {
     const float bx = (float)(b->x - a->x), by = (float)(b->y - a->y);
     const float cx = (float)(c->x - a->x), cy = (float)(c->y - a->y);
     const float det = bx * cy - cx * by;
-    *du = *dv = UV_EPS;
+    *du = *dv = UV_START;
     if (det == 0.0f) {
         return;
     }
@@ -1521,8 +1519,8 @@ static int PushRect(u_long* words, int max_len, int code) {
         o.v += m.page_y;
     }
     // what UvShift gives for one texel a pixel
-    const float du = UV_EPS - (float)(SUBPX / 2 - POLY_BIAS_X) / SUBPX;
-    const float dv = UV_EPS - (float)(SUBPX / 2 - POLY_BIAS_Y) / SUBPX;
+    const float du = UV_START - (float)(SUBPX / 2 - POLY_BIAS_X) / SUBPX;
+    const float dv = UV_START - (float)(SUBPX / 2 - POLY_BIAS_Y) / SUBPX;
     const Vtx a = MakeVtxUv(&o, true, TC_ALPHA_OPAQUE, du, dv);
     Vtx b = a, c = a, d;
     b.x = (s16)MIN(a.x + w * SUBPX, 32767);

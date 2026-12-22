@@ -64,8 +64,9 @@ static const char vertex_shader_body[] = {
     "flat out uvec4 texWindow;\n"   // GP0(E2h) as {and.xy, or.zw}
     "\n"
     "void main() {\n"
-    // polygons move their PS1 integer coords onto the pixel centres, while
-    // 1:1 sprites keep their position and step their UVs back instead
+    // polygons move their PS1 integer coords onto the pixel centres, and
+    // sample half a texel in as the PS1 does. 1:1 sprites get the same texels
+    // from the pixel centres as they are.
     "    vec2 shift = (uint(tex.w) & 0x2000u) != 0u ? halfPixel : vec2(0.0);\n"
     "    float x = ((pos.x + drawOffset.x + shift.x) / (targetSize.x / 2.0)) - "
     "1.0;\n"
@@ -79,7 +80,7 @@ static const char vertex_shader_body[] = {
     "    uint texWord = uint(tex.w);\n"
     "    tpage = texWord & 0x1FFu;\n"
     "    dither = (texWord & 0x4000u) != 0u ? 1u : 0u;\n"
-    "    rawUV = tex.xy + shift - halfPixel;\n"
+    "    rawUV = tex.xy + shift;\n"
     // Determine texture mode and pre-compute parameters
     "    subPixelMask = 0u;\n"
     "    texelShift = 0u;\n"
