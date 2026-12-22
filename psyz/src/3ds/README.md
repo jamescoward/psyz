@@ -128,9 +128,16 @@ many bytes in debug builds; release builds are unchanged.
   reads never do, and many small LoadImages over one picture go up together.
   Whole pixel rows written over a block that the GPU has drawn wait too; a
   narrower write to such a block goes up at once. Draws put the GPU ahead.
-  StoreImage, MoveImage, frame capture, 24-bit display and decoding a page that
-  was drawn into read those blocks back: submit the frame, wait for the GPU, and
-  DMA the target to linear memory.
+  StoreImage, frame capture, 24-bit display and decoding a 4-bit or 8-bit page
+  or a CLUT that was drawn into read those blocks back: submit the frame, wait
+  for the GPU, and DMA the target to linear memory.
+* **Drawn pixels as a source.** MoveImage of drawn pixels is a texture copy
+  inside video memory, queued between the draws around it (on multiples of 8;
+  otherwise it reads back). A 15-bit page that was drawn into is copied the same
+  way to a second 1024x512 texture and sampled there, since the GPU can't sample
+  what it draws to. That texture has no alpha classes, so the combiner works out
+  which texels are transparent, and every primitive takes two passes. With a
+  texture window or the mask bit settings on, the page is read back and decoded.
 * **Fixed-function emulation.** Semi-transparency, the mask bit, dithering
   and texture modulation are built from the texture combiner, the alpha test
   and blending. See the comments in `3ds_gpu.c`.
@@ -160,11 +167,11 @@ These are recorded as asked; each is documented where it is implemented.
 1. **CLUT textures.** There are no paletted textures or fragment shaders, so
    pages are expanded on the CPU. Rewriting a CLUT costs a decode of every
    page that uses it.
-2. **Render to texture.** Drawing into a page and then sampling it costs a
-   full GPU sync and a readback, plus a decode. The PSP samples EDRAM
-   directly; here the CPU must convert the data.
-3. **StoreImage and MoveImage** are synchronous. Each one that touches pixels
-   drawn this frame costs a GPU sync.
+2. **Render to texture.** Drawing into a 4-bit or 8-bit page or a CLUT and then
+   sampling it costs a full GPU sync and a readback, plus a decode. The PSP
+   samples EDRAM directly; here the CPU must convert the data.
+3. **StoreImage** is synchronous. Each one that touches pixels drawn this frame
+   costs a GPU sync.
 4. **Mask check with semi-transparency mode 0** (`(src+dst)/2`) is not exact.
    The blend factors cannot combine 0.5 with the destination alpha, so masked
    pixels are still blended (their mask bit is kept). Modes 1, 2 and 3 and
