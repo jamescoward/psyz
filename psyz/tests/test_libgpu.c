@@ -408,6 +408,55 @@ ZTEST(gpu, draw_gt4) {
     ASSERT_FRAME("draw_gt4", 1, 1.0f);
 }
 
+// Every pair of 5-bit values in each semi-transparency mode: the background
+// changes along x, the source along y, 2 pixels each.
+ZTEST(gpu, blend_every_pair_of_values) {
+    static u_short pixels[64 * 64];
+    TEST_PRIMS(TILE, tiles, 32 * 4);
+    int mode, d, s, i;
+
+#if !defined(__3DS__) && !defined(__psx__)
+    zskip("this renderer blends the source at 8 bits");
+#endif
+    for (mode = 0; mode < 4; mode++) {
+        RECT rect = {(short)(mode * 64), 0, 64, 64};
+        int wrong = 0;
+        for (i = 0; i < LEN(pixels); i++) {
+            d = i % 64 / 2;
+            pixels[i] = (u_short)(d | (d << 5) | (d << 10));
+        }
+        LoadImage(&rect, (u_long*)pixels);
+        for (s = 0; s < 32; s++) {
+            TILE* tile = &tiles[mode * 32 + s];
+            setTile(tile);
+            setSemiTrans(tile, 1);
+            setXY0(tile, mode * 64, s * 2);
+            setWH(tile, 64, 2);
+            setRGB0(tile, s * 8, s * 8, s * 8);
+            addPrim(cdb->ot, tile);
+        }
+        SetDrawMode(&cdb->drmode[0], 0, 0, getTPage(0, mode, 0, 0), NULL);
+        addPrim(cdb->ot, &cdb->drmode[0]);
+        DrawOTag(cdb->ot);
+        DrawSync(0);
+        StoreImage(&rect, (u_long*)pixels);
+        DrawSync(0);
+        ClearOTag(cdb->ot, OTSIZE);
+        for (i = 0; i < LEN(pixels); i++) {
+            int expected;
+            d = i % 64 / 2;
+            s = i / 64 / 2;
+            expected = mode == 0   ? (d + s) / 2
+                       : mode == 1 ? d + s
+                       : mode == 2 ? d - s
+                                   : d + s / 4;
+            expected = expected < 0 ? 0 : expected > 31 ? 31 : expected;
+            wrong += (pixels[i] & 31) != expected;
+        }
+        zexpect_s32_eq(0, wrong);
+    }
+}
+
 ZTEST(gpu, draw_sprt_8bpp) {
     TIM_IMAGE tim;
     zassert_s32_eq(0, OpenTIM((u_long*)img_4bpp));
