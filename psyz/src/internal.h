@@ -38,6 +38,9 @@ void Psyz_KernelRaise(unsigned int desc, unsigned int spec);
 // the audio thread can use it.
 void Psyz_KernelPost(void (*fn)(void));
 
+// The same, no sooner than delay_us from now.
+void Psyz_KernelPostIn(void (*fn)(void), uint32_t delay_us);
+
 // Raises the vblank interrupt; VSync calls it once per emulated frame.
 void Psyz_KernelVBlank(void);
 
