@@ -48,6 +48,18 @@ static inline uint32_t Tc_ImageIndex(
     return Tc_TiledIndex(x, Tc_ImageRow(y, h), w);
 }
 
+// Index in a tiled w x h surface of the 8x8 tile that holds image texels
+// (x .. x + 7, y .. y + 7); x and y are multiples of 8.
+static inline uint32_t Tc_TileAt(
+    uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    return (((h - 1u - y) >> 3) * (w >> 3) + (x >> 3)) * 64u;
+}
+
+// One 8x8 tile of a row-major PS1 image, stride texels from row to row, to and
+// from a tile of an RGBA5551 surface.
+void Tc_TileFromPs1(uint16_t* tile, const uint16_t* image, int stride);
+void Tc_TileToPs1(uint16_t* image, int stride, const uint16_t* tile);
+
 // Row-major image (y = 0 at the top) <-> tiled surface. w and h are
 // multiples of 8.
 void Tc_Swizzle16(uint16_t* dst, const uint16_t* src, int w, int h);

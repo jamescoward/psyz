@@ -119,12 +119,16 @@ many bytes in debug builds; release builds are unchanged.
   touch. A cached page whose page or CLUT blocks changed is decoded again. If
   a draw of the current frame still samples the old texels, the page moves to
   another slot.
-* **CPU shadow of VRAM.** The CPU keeps a shadow copy of VRAM. Transfers
-  write it directly. LoadImage also goes through a staging texture and a
-  copy quad. Draws only mark blocks as GPU-dirty. StoreImage, MoveImage,
-  frame capture, 24-bit display and decoding a page that was drawn into all
-  read dirty blocks back: submit the frame, wait for the GPU, and DMA the
-  target to linear memory.
+* **CPU shadow of VRAM.** The CPU keeps a shadow copy of VRAM, and either copy
+  of a 16x16 block may be ahead of the other. Transfers write the shadow only.
+  A block goes up to the render target through a staging texture when something
+  is drawn over it or it is shown, so textures and CLUTs that only the decoder
+  reads never do, and many small LoadImages over one picture go up together.
+  Whole pixel rows written over a block that the GPU has drawn wait too; a
+  narrower write to such a block goes up at once. Draws put the GPU ahead.
+  StoreImage, MoveImage, frame capture, 24-bit display and decoding a page that
+  was drawn into read those blocks back: submit the frame, wait for the GPU, and
+  DMA the target to linear memory.
 * **Fixed-function emulation.** Semi-transparency, the mask bit, dithering
   and texture modulation are built from the texture combiner, the alpha test
   and blending. See the comments in `3ds_gpu.c`.
