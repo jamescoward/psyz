@@ -2868,3 +2868,5 @@ int Draw_ExequeSync(void) {
     xfer_used = 0;
     return 0;
 }
+
+int Psyz_VideoSetSoftwareRenderer(int on) { return on ? -1 : 0; }

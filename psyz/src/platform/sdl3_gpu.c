@@ -9,6 +9,15 @@
 #include "../internal.h"
 #include <SDL3/SDL.h>
 #include "sdl3_common.h"
+#include "rasterizer.h"
+// Psyz_VideoSetSoftwareRenderer: sdl3_software.c does all the drawing, in its
+// own VRAM, and the GPU only gets a copy of that VRAM to show.
+static bool software;
+static void SyncSoftware(void);
+#define SOFTWARE_STATE(call)                                                   \
+    if (software) {                                                            \
+        software_rasterizer.call;                                              \
+    }
 #include "sdl3_draw.h"
 #include "rgb24.h"
 static bool display_rgb24;
@@ -1034,6 +1043,7 @@ static void PlatformBackend_Present(void) {
         finish_time = SDL_GetPerformanceCounter();
         return;
     }
+    SyncSoftware();
 
     ApplyPendingInternalRes();
 
@@ -1321,6 +1331,7 @@ static int CapturedLines(int h, unsigned res) {
 }
 
 unsigned char* Psyz_VideoAllocCapturedFrame(int* w, int* h) {
+    SyncSoftware();
     VideoLayout layout = ResolveVideoLayout();
     int fb_index = layout.native && !display_rgb24 && device
                        ? FindFbByOrigin(display_area.x, display_area.y)
@@ -1344,6 +1355,7 @@ unsigned char* Psyz_VideoAllocCapturedFrame(int* w, int* h) {
 }
 
 unsigned char* Psyz_VideoAllocVramDump(int* w, int* h) {
+    SyncSoftware();
     SyncCanvasesForRead();
     *w = VRAM_W;
     *h = VRAM_H;
@@ -1414,7 +1426,13 @@ static void ApplyDisplayPendingChanges() {
     }
 }
 
-void Draw_Reset() { NOT_IMPLEMENTED; }
+void Draw_Reset() {
+    if (software) {
+        software_rasterizer.reset();
+        return;
+    }
+    NOT_IMPLEMENTED;
+}
 
 void Draw_DisplayEnable(unsigned int on) {
     disp_on = on;
@@ -1492,6 +1510,9 @@ void Draw_SetDisplayMode(DisplayMode* mode) {
 }
 
 int Draw_ExequeSync() {
+    if (software) {
+        return software_rasterizer.exeque_sync();
+    }
     if (!n_readbacks) {
         return 0;
     }
@@ -1520,6 +1541,9 @@ int Draw_ExequeSync() {
 // optimization to avoid sampling the VRAM on an untextured batch draw
 static bool batch_has_texture = false;
 int Draw_PushPrim(u_long* packets, int max_len) {
+    if (software) {
+        return software_rasterizer.push_prim(packets, max_len);
+    }
     int len = max_len;
     int code = (int)(*packets >> 24) & 0xFF;
     bool isPoly = !(code & 0x40);
@@ -1792,15 +1816,18 @@ int Draw_PushPrim(u_long* packets, int max_len) {
 }
 
 void Draw_SetAreaStart(int x, int y) {
+    SOFTWARE_STATE(area_start(x, y));
     draw_area_start.x = x;
     draw_area_start.y = y;
 }
 void Draw_SetAreaEnd(int x, int y) {
+    SOFTWARE_STATE(area_end(x, y));
     draw_area_end.x = x;
     draw_area_end.y = y;
     UpdateScissor();
 }
 void Draw_SetOffset(int x, int y) {
+    SOFTWARE_STATE(offset(x, y));
     Draw_FlushBuffer();
 
     x = x % VRAM_W;
@@ -1810,6 +1837,10 @@ void Draw_SetOffset(int x, int y) {
 }
 
 void Draw_ClearImage(PS1_RECT* rect, u_char r, u_char g, u_char b) {
+    if (software) {
+        software_rasterizer.clear_image(rect, r, g, b);
+        return;
+    }
     if (rect->w == 0 || rect->h == 0) {
         return;
     }
@@ -1849,7 +1880,7 @@ static void UploadVramPart(const PS1_RECT* rect, SDL_Rect clip) {
     SyncNativeVramToScaled(part.x, part.y, part.w, part.h);
 }
 
-void Draw_LoadImage(PS1_RECT* rect, u_long* p) {
+static void LoadImageToGpu(PS1_RECT* rect, u_long* p) {
     if (rect->w <= 0 || rect->h <= 0) {
         return;
     }
@@ -1902,7 +1933,35 @@ void Draw_LoadImage(PS1_RECT* rect, u_long* p) {
     }
 }
 
+void Draw_LoadImage(PS1_RECT* rect, u_long* p) {
+    if (software) {
+        software_rasterizer.load_image(rect, p);
+        return;
+    }
+    LoadImageToGpu(rect, p);
+}
+
+// Gives the GPU the software renderer's VRAM, before it is shown or read.
+static void SyncSoftware(void) {
+    if (software) {
+        PS1_RECT all = {0, 0, VRAM_W, VRAM_H};
+        LoadImageToGpu(&all, (u_long*)SoftwareRasterizer_GetVram());
+    }
+}
+
+int Psyz_VideoSetSoftwareRenderer(int on) {
+    if (on && !software) {
+        SoftwareRasterizer_Reset();
+    }
+    software = on != 0;
+    return 0;
+}
+
 void Draw_StoreImage(PS1_RECT* rect, u_long* p) {
+    if (software) {
+        software_rasterizer.store_image(rect, p);
+        return;
+    }
     if (rect->w == 0 || rect->h == 0) {
         return;
     }
@@ -1956,6 +2015,10 @@ void Draw_StoreImage(PS1_RECT* rect, u_long* p) {
 }
 
 void Draw_MoveImage(PS1_RECT* rect, unsigned int x, unsigned int y) {
+    if (software) {
+        software_rasterizer.move_image(rect, x, y);
+        return;
+    }
     if (rect->x == x && rect->y == y) {
         return;
     }

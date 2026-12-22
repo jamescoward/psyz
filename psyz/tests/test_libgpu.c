@@ -408,6 +408,39 @@ ZTEST(gpu, draw_gt4) {
     ASSERT_FRAME("draw_gt4", 1, 1.0f);
 }
 
+// B + F/4 with both at 5 bits: 12 + 31/4 is 19. At 8 bits it comes to 20.
+ZTEST(gpu, software_renderer_blends_at_5_bits) {
+    DR_TPAGE* mode = (DR_TPAGE*)&cdb->drmode[0];
+    TEST_PRIMS(TILE, tiles, 2);
+    zimage frame;
+    int i;
+
+    if (Psyz_VideoSetSoftwareRenderer(1)) {
+        zskip("no software renderer");
+    }
+    PutDrawEnv(&cdb->draw);
+    PutDispEnv(&cdb->disp);
+    for (i = 0; i < 2; i++) {
+        setTile(&tiles[i]);
+        setXY0(&tiles[i], 16, 32);
+        setWH(&tiles[i], 16, 16);
+    }
+    setRGB0(&tiles[0], 12 * 8 + 7, 0, 0);
+    setRGB0(&tiles[1], 31 * 8 + 7, 0, 0);
+    setSemiTrans(&tiles[1], 1);
+    addPrim(cdb->ot, &tiles[1]);
+    SetDrawTPage(mode, 0, 0, getTPage(0, 3, 0, 0));
+    addPrim(cdb->ot, mode);
+    addPrim(cdb->ot, &tiles[0]);
+    DrawOTag(cdb->ot);
+    DrawSync(0);
+    VSync(0);
+    frame = zimage_frontbuffer();
+    Psyz_VideoSetSoftwareRenderer(0);
+    zexpect_u16_eq(19, FramePixel(&frame, 24, 40));
+    zimage_free(&frame);
+}
+
 // Bit 15 of a CLUT word is not part of the CLUT's place in VRAM.
 ZTEST(gpu, clut_bit_15_is_ignored) {
     static const u_short colors[16] = {0, 0x03E0};
@@ -417,6 +450,8 @@ ZTEST(gpu, clut_bit_15_is_ignored) {
     zimage frame;
     int i;
 
+    // neither sprite shows on the PSP, not even the one without the bit
+    zskip_targets("psp");
     for (i = 0; i < LEN(texels); i++) {
         texels[i] = 0x1111;
     }

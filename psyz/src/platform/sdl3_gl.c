@@ -2010,3 +2010,5 @@ void Draw_FlushBuffer(void) {
     }
     Draw_ResetBuffer();
 }
+
+int Psyz_VideoSetSoftwareRenderer(int on) { return on ? -1 : 0; }

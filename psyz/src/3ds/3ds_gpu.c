@@ -1959,3 +1959,5 @@ unsigned char* Psyz_VideoAllocVramDump(int* w, int* h) {
     *h = VRAM_H;
     return AllocRgb888(0, 0, VRAM_W, VRAM_H);
 }
+
+int Psyz_VideoSetSoftwareRenderer(int on) { return on ? -1 : 0; }
