@@ -115,7 +115,10 @@ static PendingEvent pending[32];
 static int pending_len;
 
 static void* post_lock;
-static void (*posted[16])(void);
+static struct {
+    void (*fn)(void);
+    uint32_t due_us;
+} posted[16];
 static int posted_len;
 
 static void (*vsync_callbacks[8])(void);
@@ -211,24 +214,51 @@ static void ServiceLine(int line) {
     }
 }
 
-static void DrainPosted(void) {
-    for (;;) {
-        void (*fn)(void) = NULL;
-        Psyz_OsLock(post_lock);
-        if (posted_len > 0) {
-            fn = posted[0];
-            posted_len--;
-            memmove(posted, posted + 1, posted_len * sizeof(*posted));
-        }
-        Psyz_OsUnlock(post_lock);
-        if (!fn) {
-            return;
-        }
-        fn();
-    }
+static int IsDue(uint32_t deadline_us, uint32_t now_us) {
+    return (int32_t)(now_us - deadline_us) >= 0;
 }
 
-// Runs every unmasked latched line, queued event and posted callback.
+// Runs the first posted callback that is due. Returns 0 when none is.
+static int RunPosted(void) {
+    void (*fn)(void) = NULL;
+    if (!posted_len) {
+        return 0;
+    }
+    Psyz_OsLock(post_lock);
+    const uint32_t now = Psyz_OsNowUs();
+    for (int i = 0; i < posted_len; i++) {
+        if (IsDue(posted[i].due_us, now)) {
+            fn = posted[i].fn;
+            posted_len--;
+            memmove(
+                &posted[i], &posted[i + 1], (posted_len - i) * sizeof(*posted));
+            break;
+        }
+    }
+    Psyz_OsUnlock(post_lock);
+    if (!fn) {
+        return 0;
+    }
+    fn();
+    return 1;
+}
+
+// Brings *deadline_us forward to the first posted callback's time. triggered:
+// whether *deadline_us holds a time yet. Returns whether it does now.
+static int PostedDeadline(int triggered, uint32_t* deadline_us) {
+    Psyz_OsLock(post_lock);
+    for (int i = 0; i < posted_len; i++) {
+        if (!triggered || (int32_t)(posted[i].due_us - *deadline_us) < 0) {
+            *deadline_us = posted[i].due_us;
+            triggered = 1;
+        }
+    }
+    Psyz_OsUnlock(post_lock);
+    return triggered;
+}
+
+// Runs every unmasked latched line, queued event and posted callback that is
+// due.
 // Needs the kernel lock outside of a critical section.
 static void ServicePending(void) {
     if (in_interrupt || in_critical_section) {
@@ -248,9 +278,7 @@ static void ServicePending(void) {
             pending_len--;
             memmove(pending, pending + 1, pending_len * sizeof(*pending));
             DeliverLocked(ev.desc, ev.spec);
-        } else if (posted_len > 0) {
-            DrainPosted();
-        } else {
+        } else if (!RunPosted()) {
             break;
         }
     }
@@ -320,11 +348,15 @@ void Psyz_KernelRaise(unsigned int desc, unsigned int spec) {
 }
 
 static void StartIrqThread(void);
-void Psyz_KernelPost(void (*fn)(void)) {
+void Psyz_KernelPost(void (*fn)(void)) { Psyz_KernelPostIn(fn, 0); }
+
+void Psyz_KernelPostIn(void (*fn)(void), uint32_t delay_us) {
     KernelInit();
     Psyz_OsLock(post_lock);
     if (posted_len < LEN(posted)) {
-        posted[posted_len++] = fn;
+        posted[posted_len].fn = fn;
+        posted[posted_len].due_us = Psyz_OsNowUs() + delay_us;
+        posted_len++;
     } else {
         WARNF("dropped a posted interrupt");
     }
@@ -495,10 +527,6 @@ static unsigned CounterClock(int i, long mode) {
     }
 }
 
-static int IsDue(uint32_t deadline_us, uint32_t now_us) {
-    return (int32_t)(now_us - deadline_us) >= 0;
-}
-
 static void CounterStep(RootCounter* c) {
     c->last_us = c->next_us;
     c->next_us += c->period_us;
@@ -555,7 +583,8 @@ static int ServiceTimers(uint32_t* deadline_us) {
 static void IrqThread(void) {
     for (;;) {
         uint32_t deadline;
-        if (!ServiceTimers(&deadline)) {
+        int timed = ServiceTimers(&deadline);
+        if (!PostedDeadline(timed, &deadline)) {
             Psyz_OsBellWait(bell_irq, PSYZ_OS_FOREVER);
             continue;
         }

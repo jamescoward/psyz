@@ -212,6 +212,8 @@ ZTEST(gpu, drawprim_drawing_offset) {
 
 // The display shows the DISPENV's screen.h lines, not the whole 240.
 ZTEST(gpu, display_height_follows_screen_h) {
+    // the PSP captures its own screen, which has all of the mode's lines
+    zskip_targets("psp");
     DISPENV disp = cdb->disp;
     zimage frame;
 
