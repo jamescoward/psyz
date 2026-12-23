@@ -558,6 +558,17 @@ ZTEST(gpu, drawn_pixels_as_a_texture) {
     }
 }
 
+// The same colour but for one step in each channel, which the PSP draws darker.
+static int IsColor(u_short expected, u_short actual) {
+    int shift;
+    for (shift = 0; shift < 15; shift += 5) {
+        if (abs((expected >> shift & 31) - (actual >> shift & 31)) > 1) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 // MoveImage of pixels that were just drawn, on whole tiles and off them, then
 // drawing over the source. Some renderers set bit 15 of what they draw.
 ZTEST(gpu, move_drawn_pixels) {
@@ -577,21 +588,22 @@ ZTEST(gpu, move_drawn_pixels) {
     PutDispEnv(&cdb->disp);
     frame = zimage_frontbuffer();
     zassert_s32_eq(SCREEN_WIDTH, frame.width);
-    zexpect_u16_eq(0x7FFF, FramePixel(&frame, 192, 64) & 0x7FFF);
-    zexpect_u16_eq(0, FramePixel(&frame, 71, 72) & 0x7FFF);
-    zexpect_u16_eq(0x001F, FramePixel(&frame, 72, 72) & 0x7FFF);
-    zexpect_u16_eq(0x001F, FramePixel(&frame, 87, 87) & 0x7FFF);
-    zexpect_u16_eq(0x03E0, FramePixel(&frame, 88, 72) & 0x7FFF);
-    zexpect_u16_eq(0x03E0, FramePixel(&frame, 103, 79) & 0x7FFF);
-    zexpect_u16_eq(0x7C00, FramePixel(&frame, 104, 72) &
-                               0x7FFF); // the blue tile beside it
-    zexpect_u16_eq(0, FramePixel(&frame, 88, 88) & 0x7FFF);
-    zexpect_u16_eq(0x001F, FramePixel(&frame, 73, 109) & 0x7FFF);
-    zexpect_u16_eq(0x001F, FramePixel(&frame, 85, 117) & 0x7FFF);
-    zexpect_u16_eq(0x03E0, FramePixel(&frame, 86, 109) & 0x7FFF);
-    zexpect_u16_eq(0x03E0, FramePixel(&frame, 92, 117) & 0x7FFF);
-    zexpect_u16_eq(0, FramePixel(&frame, 93, 109) & 0x7FFF);
-    zexpect_u16_eq(0, FramePixel(&frame, 86, 118) & 0x7FFF);
+    zexpect_s32_eq(1, IsColor(0x7FFF, FramePixel(&frame, 192, 64)));
+    zexpect_s32_eq(1, IsColor(0, FramePixel(&frame, 71, 72)));
+    zexpect_s32_eq(1, IsColor(0x001F, FramePixel(&frame, 72, 72)));
+    zexpect_s32_eq(1, IsColor(0x001F, FramePixel(&frame, 87, 87)));
+    zexpect_s32_eq(1, IsColor(0x03E0, FramePixel(&frame, 88, 72)));
+    zexpect_s32_eq(1, IsColor(0x03E0, FramePixel(&frame, 103, 79)));
+    zexpect_s32_eq(
+        1, IsColor(
+               0x7C00, FramePixel(&frame, 104, 72))); // the blue tile beside it
+    zexpect_s32_eq(1, IsColor(0, FramePixel(&frame, 88, 88)));
+    zexpect_s32_eq(1, IsColor(0x001F, FramePixel(&frame, 73, 109)));
+    zexpect_s32_eq(1, IsColor(0x001F, FramePixel(&frame, 85, 117)));
+    zexpect_s32_eq(1, IsColor(0x03E0, FramePixel(&frame, 86, 109)));
+    zexpect_s32_eq(1, IsColor(0x03E0, FramePixel(&frame, 92, 117)));
+    zexpect_s32_eq(1, IsColor(0, FramePixel(&frame, 93, 109)));
+    zexpect_s32_eq(1, IsColor(0, FramePixel(&frame, 86, 118)));
     zimage_free(&frame);
 }
 
