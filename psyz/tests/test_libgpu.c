@@ -481,6 +481,132 @@ ZTEST(gpu, clut_bit_15_is_ignored) {
     zimage_free(&frame);
 }
 
+// Draws a list of prims, first to last.
+static void DrawList(void* first, void* second, void* third) {
+    ClearOTag(cdb->ot, OTSIZE);
+    if (third) {
+        addPrim(cdb->ot, third);
+    }
+    addPrim(cdb->ot, second);
+    addPrim(cdb->ot, first);
+    DrawOTag(cdb->ot);
+    DrawSync(0);
+}
+
+static void DrawTileAt(int x, int y, int r, int g, int b, int stp) {
+    TEST_PRIMS(TILE, tile, 1);
+    TEST_PRIMS(DR_STP, mask, 2);
+    setTile(tile);
+    setXY0(tile, x, y);
+    setWH(tile, 16, 16);
+    setRGB0(tile, r, g, b);
+    setlen(&mask[0], 2); // SetDrawStp
+    setlen(&mask[1], 2);
+    mask[0].code[0] = 0xE6000000 | stp;
+    mask[1].code[0] = 0xE6000000;
+    mask[0].code[1] = mask[1].code[1] = 0;
+    DrawList(&mask[0], tile, &mask[1]);
+}
+
+static u_short PixelAt(int x, int y) {
+    static u_short pixels[32 * 32];
+    RECT rect = {(short)(x & ~31), (short)(y & ~31), 32, 32};
+    StoreImage(&rect, (u_long*)pixels);
+    DrawSync(0);
+    return pixels[(y & 31) * 32 + (x & 31)];
+}
+
+// A 15-bit page that was drawn: 16 pixels each of red, green with the STP bit,
+// and nothing, sampled onto blue.
+ZTEST(gpu, drawn_pixels_as_a_texture) {
+    TEST_PRIMS(SPRT, sprts, 1);
+    DRAWENV env;
+    RECT page = {640, 0, 64, 64};
+    int semi;
+
+    if (!ztest_is_target("ps1;3ds") && Psyz_VideoSetSoftwareRenderer(1)) {
+        zskip("the mask bit is not implemented");
+    }
+    ClearImage(&page, 0, 0, 0);
+    SetDefDrawEnv(&env, 0, 0, 1024, 512);
+    env.dtd = 0;
+    PutDrawEnv(&env);
+    DrawTileAt(640, 0, 0xF8, 0, 0, 0);
+    DrawTileAt(656, 0, 0, 0xF8, 0, 1);
+    for (semi = 0; semi < 3; semi++) {
+        const int y = 64 + semi * 32;
+        if (semi == 2) { // drawn again: the texture changes with it
+            DrawTileAt(640, 0, 0x40, 0x40, 0x40, 0);
+        }
+        DrawTileAt(32, y, 0, 0, 0x80, 0);
+        DrawTileAt(48, y, 0, 0, 0x80, 0);
+        DrawTileAt(64, y, 0, 0, 0x80, 0);
+        SetDrawMode(&cdb->drmode[0], 0, 0, getTPage(2, 1, 640, 0), NULL);
+        setSprt(sprts);
+        setSemiTrans(sprts, semi == 1);
+        setRGB0(sprts, 0x80, 0x80, 0x80);
+        setXY0(sprts, 32, y);
+        setWH(sprts, 48, 16);
+        setUV0(sprts, 0, 0);
+        DrawList(&cdb->drmode[0], sprts, NULL);
+        zexpect_u16_eq(semi == 2 ? 0x2108 : 0x001F, PixelAt(40, y + 8));
+        zexpect_u16_eq(semi == 1 ? 0xC3E0 : 0x83E0, PixelAt(56, y + 8));
+        zexpect_u16_eq(0x4000, PixelAt(72, y + 8));
+    }
+    if (!ztest_is_target("ps1;3ds")) {
+        Psyz_VideoSetSoftwareRenderer(0);
+    }
+}
+
+// The same colour but for one step in each channel, which the PSP draws darker.
+static int IsColor(u_short expected, u_short actual) {
+    int shift;
+    for (shift = 0; shift < 15; shift += 5) {
+        if (abs((expected >> shift & 31) - (actual >> shift & 31)) > 1) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// MoveImage of pixels that were just drawn, on whole tiles and off them, then
+// drawing over the source. Some renderers set bit 15 of what they draw.
+ZTEST(gpu, move_drawn_pixels) {
+    zimage frame;
+    RECT rect = {192, 64, 32, 16};
+    RECT odd = {195, 66, 20, 9}, page = {64, 64, 192, 128};
+
+    ClearImage(&page, 0, 0, 0);
+    DrawTileAt(192, 64, 0xF8, 0, 0, 0);
+    DrawTileAt(208, 64, 0, 0xF8, 0, 0);
+    DrawTileAt(96, 64, 0, 0, 0xF8, 0);
+    MoveImage(&rect, 72, 72);
+    MoveImage(&odd, 73, 109);
+    DrawSync(0);
+    DrawTileAt(192, 64, 0xF8, 0xF8, 0xF8, 0);
+    VSync(0);
+    PutDispEnv(&cdb->disp);
+    frame = zimage_frontbuffer();
+    zassert_s32_eq(SCREEN_WIDTH, frame.width);
+    zexpect_s32_eq(1, IsColor(0x7FFF, FramePixel(&frame, 192, 64)));
+    zexpect_s32_eq(1, IsColor(0, FramePixel(&frame, 71, 72)));
+    zexpect_s32_eq(1, IsColor(0x001F, FramePixel(&frame, 72, 72)));
+    zexpect_s32_eq(1, IsColor(0x001F, FramePixel(&frame, 87, 87)));
+    zexpect_s32_eq(1, IsColor(0x03E0, FramePixel(&frame, 88, 72)));
+    zexpect_s32_eq(1, IsColor(0x03E0, FramePixel(&frame, 103, 79)));
+    zexpect_s32_eq(
+        1, IsColor(
+               0x7C00, FramePixel(&frame, 104, 72))); // the blue tile beside it
+    zexpect_s32_eq(1, IsColor(0, FramePixel(&frame, 88, 88)));
+    zexpect_s32_eq(1, IsColor(0x001F, FramePixel(&frame, 73, 109)));
+    zexpect_s32_eq(1, IsColor(0x001F, FramePixel(&frame, 85, 117)));
+    zexpect_s32_eq(1, IsColor(0x03E0, FramePixel(&frame, 86, 109)));
+    zexpect_s32_eq(1, IsColor(0x03E0, FramePixel(&frame, 92, 117)));
+    zexpect_s32_eq(1, IsColor(0, FramePixel(&frame, 93, 109)));
+    zexpect_s32_eq(1, IsColor(0, FramePixel(&frame, 86, 118)));
+    zimage_free(&frame);
+}
+
 // Every pair of 5-bit values in each semi-transparency mode: the background
 // changes along x, the source along y, 2 pixels each.
 ZTEST(gpu, blend_every_pair_of_values) {

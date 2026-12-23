@@ -15,7 +15,9 @@
 // target ahead. Reading such a block back (StoreImage, MoveImage, frame
 // capture, and decoding a texture page that was drawn into) submits the frame,
 // waits for the GPU and copies the render target back: every such read is a
-// full GPU sync, counted in the statistics.
+// full GPU sync, counted in the statistics. Copies the GPU can make itself
+// don't need one: MoveImage of drawn pixels, and 15-bit pages that were drawn
+// into, which are sampled from a copy of the render target (page_tex).
 //
 // At VSync the PS1 display area is scaled onto the top screen.
 //
@@ -82,6 +84,7 @@ enum {
     TEX_STAGE = -2, // the LoadImage staging texture
     TEX_VRAM = -3,  // the VRAM render target (presenting)
     TEX_RGB24 = -4, // the 24-bit display texture (presenting)
+    TEX_PAGE = -5,  // drawn 15-bit pages, see page_tex
 };
 enum {
     BLEND_NONE = 0,
@@ -130,6 +133,9 @@ static C3D_Tex stage_tex;  // blocks on their way to vram_tex, linear memory
 static C3D_Tex dither_tex; // 8x8, the 4x4 PS1 matrix twice, plus DITHER_BIAS
 #define DITHER_BIAS 4
 static C3D_Tex rgb24_tex; // 24-bit display modes, allocated on first use
+// A copy of the render target's blocks that primitives sample as 15-bit pages,
+// at the same place as in VRAM. The GPU can't sample what it draws to.
+static C3D_Tex page_tex;
 static C3D_Tex slot_tex[TC_SLOTS];
 static int n_slots;
 static u16* readback; // tiled copy of vram_tex, linear memory
@@ -141,6 +147,11 @@ static u16* shadow; // PS1 VRAM as the CPU knows it
 static u64 gpu_ahead[TC_VBLOCKS_Y]; // drawn since the shadow last had it
 static u64 cpu_ahead[TC_VBLOCKS_Y]; // written since the render target had it
 static u16 cpu_rows[TC_VBLOCKS_Y][TC_VBLOCKS_X];
+static u64 page_ready[TC_VBLOCKS_Y]; // page_tex has the render target's block
+// Texture copies queued in this frame. Each takes two of the 32 entries of
+// citro3d's queue.
+#define MAX_COPIES 10
+static int copies;
 // The 16x16 cells of stage_tex that this frame's uploads have used, in rows.
 static int stage_x, stage_y;
 static TcCache tc;
@@ -244,6 +255,7 @@ static void BeginFrame(void) {
     cmdbuf_low = false;
     vused = batch_first = 0;
     stage_x = stage_y = 0;
+    copies = 0;
     C3D_FrameDrawOn(vram_rt); // also resets the viewport and the scissor
     BindPipeline();
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, loc_proj, &proj_vram);
@@ -381,11 +393,9 @@ static bool ClipToArea(int* x0, int* y0, int* x1, int* y1) {
     return ClipToVram(x0, y0, x1, y1);
 }
 
-// A draw is about to change [x0, x1] x [y0, y1] (inclusive) on the GPU.
-static void NoteGpuWrite(int x0, int y0, int x1, int y1) {
-    if (!ClipToArea(&x0, &y0, &x1, &y1)) {
-        return;
-    }
+// The GPU is about to change pixels in the blocks of [x0, x1] x [y0, y1]
+// (inclusive, inside VRAM).
+static void NoteGpuBlocks(int x0, int y0, int x1, int y1) {
     // a block the GPU already had ahead had its version bumped when it got
     // there, and nothing decoded it since: no need to bump it again
     const u64 columns = BlockColumns(x0, x1);
@@ -393,6 +403,7 @@ static void NoteGpuWrite(int x0, int y0, int x1, int y1) {
     for (int by = y0 / TC_VBLOCK; by <= y1 / TC_VBLOCK; by++) {
         fresh |= columns & ~gpu_ahead[by];
         gpu_ahead[by] |= columns;
+        page_ready[by] &= ~columns;
     }
     if (fresh) {
         Tc_NoteWrite(&tc, x0, y0, x1 - x0 + 1, y1 - y0 + 1);
@@ -431,6 +442,8 @@ static C3D_Tex* TexOf(int tex) {
         return &vram_tex;
     case TEX_RGB24:
         return &rgb24_tex;
+    case TEX_PAGE:
+        return &page_tex;
     default:
         return &slot_tex[tex];
     }
@@ -441,6 +454,12 @@ static void ApplyBlend(const DrawState* s) {
     const GPU_BLENDFACTOR src =
         s->check_mask ? GPU_ONE_MINUS_DST_ALPHA : GPU_ONE;
     const GPU_BLENDFACTOR keep_a = s->check_mask ? GPU_DST_ALPHA : GPU_ZERO;
+    if (s->tex == TEX_PAGE && s->pass == PASS_NOSTP) {
+        // the alpha that passed the test is not the mask bit, which is 0
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO,
+                       GPU_ZERO, GPU_ZERO);
+        return;
+    }
     switch (s->blend) {
     case BLEND_NONE:
         C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, src, keep_a, src, keep_a);
@@ -471,6 +490,10 @@ static void ApplyBlend(const DrawState* s) {
 // when the mask bit is forced.
 static void ApplyAlphaTest(const DrawState* s) {
     const int force = s->set_mask ? 0x80 : 0;
+    if (s->tex == TEX_PAGE) {
+        C3D_AlphaTest(true, GPU_GREATER, 0); // see ApplyPageAlpha
+        return;
+    }
     switch (s->pass) {
     case PASS_ALL:
         C3D_AlphaTest(false, GPU_ALWAYS, 0);
@@ -484,6 +507,29 @@ static void ApplyAlphaTest(const DrawState* s) {
     case PASS_STP:
         C3D_AlphaTest(true, GPU_EQUAL, s->set_mask ? 0xFF : TC_ALPHA_STP);
         break;
+    }
+}
+
+// page_tex has no alpha classes, only the STP bit as its alpha. The alpha
+// channel of the first three stages works out whether a texel is in the class
+// of the pass: r + g + b - a is above 0 for one without the STP bit that isn't
+// transparent (0x0000), and a for one with it.
+static void ApplyPageAlpha(int pass) {
+    C3D_TexEnv* env = C3D_GetTexEnv(0);
+    C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE0, GPU_TEXTURE0, 0);
+    C3D_TexEnvOpAlpha(env, GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_SRC_G, 0);
+    C3D_TexEnvFunc(env, C3D_Alpha, GPU_ADD);
+    env = C3D_GetTexEnv(1);
+    C3D_TexEnvSrc(env, C3D_Alpha, GPU_PREVIOUS, GPU_TEXTURE0, 0);
+    C3D_TexEnvOpAlpha(env, GPU_TEVOP_A_SRC_ALPHA, GPU_TEVOP_A_SRC_B, 0);
+    C3D_TexEnvFunc(env, C3D_Alpha, GPU_ADD);
+    env = C3D_GetTexEnv(2);
+    if (pass == PASS_STP) {
+        C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE0, 0, 0);
+        C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
+    } else {
+        C3D_TexEnvSrc(env, C3D_Alpha, GPU_PREVIOUS, GPU_TEXTURE0, 0);
+        C3D_TexEnvFunc(env, C3D_Alpha, GPU_SUBTRACT);
     }
 }
 
@@ -560,6 +606,9 @@ static void ApplyTexEnv(const DrawState* s) {
     while (stage < 6) {
         C3D_TexEnvInit(C3D_GetTexEnv(stage++)); // pass the previous through
     }
+    if (s->tex == TEX_PAGE) {
+        ApplyPageAlpha(s->pass);
+    }
 }
 
 static void ApplyState(const DrawState* s) {
@@ -582,15 +631,21 @@ static void ApplyState(const DrawState* s) {
             C3D_TexBind(0, NULL);
         }
     }
+    // page_tex works out alpha its own way, for each pass
+    const bool page_changed =
+        old && (old->tex == TEX_PAGE || s->tex == TEX_PAGE) &&
+        (old->tex != s->tex || old->pass != s->pass);
     if (!old || old->raw != s->raw || old->dither != s->dither ||
         old->set_mask != s->set_mask || old->blend != s->blend ||
-        (old->tex == TEX_NONE) != (s->tex == TEX_NONE)) {
+        (old->tex == TEX_NONE) != (s->tex == TEX_NONE) || page_changed) {
         ApplyTexEnv(s);
     }
-    if (!old || old->blend != s->blend || old->check_mask != s->check_mask) {
+    if (!old || old->blend != s->blend || old->check_mask != s->check_mask ||
+        page_changed) {
         ApplyBlend(s);
     }
-    if (!old || old->pass != s->pass || old->set_mask != s->set_mask) {
+    if (!old || old->pass != s->pass || old->set_mask != s->set_mask ||
+        page_changed) {
         ApplyAlphaTest(s);
     }
     cur_state = *s;
@@ -667,6 +722,7 @@ static bool InitPlatform(void) {
             C3D_RenderTargetCreateFromTex(&vram_tex, GPU_TEXFACE_2D, 0, -1);
         ok = vram_rt != NULL;
     }
+    ok = ok && C3D_TexInitVRAM(&page_tex, VRAM_W, VRAM_H, GPU_RGBA5551);
     ok = ok && C3D_TexInit(&stage_tex, VRAM_W, VRAM_H, GPU_RGBA5551);
     readback = ok ? linearAlloc(VRAM_W * VRAM_H * sizeof(u16)) : NULL;
     shadow = ok ? calloc(VRAM_W * VRAM_H, sizeof(u16)) : NULL;
@@ -725,6 +781,7 @@ void Psyz_3dsGpuShutdown(void) {
     C3D_RenderTargetDelete(top_rt);
     C3D_RenderTargetDelete(vram_rt);
     C3D_TexDelete(&vram_tex);
+    C3D_TexDelete(&page_tex);
     C3D_TexDelete(&stage_tex);
     C3D_TexDelete(&dither_tex);
     if (rgb24_tex.data) {
@@ -926,7 +983,11 @@ static void UvShift(
 // and the combiner rounds texel * colour / 255 and doubles it, which comes out
 // one 5-bit step too bright for 13% of all pairs. One less makes that 5%. 128
 // stays: it is what leaves a texture as it is, and it is exact.
-static inline u8 ModulateColor(u8 c) { return c && c != 128 ? c - 1 : c; }
+// Texels of page_tex are widened with their top bits (31 is 255, not 248), so
+// there it is 31/32 of the colour, which is exact for 128 too.
+static inline u8 ModulateColor(u8 c, bool from_page) {
+    return from_page ? (u8)(c * 31 >> 5) : c && c != 128 ? (u8)(c - 1) : c;
+}
 
 static int BlendOf(int abr) { return BLEND_HALF + (abr & 3); }
 
@@ -1045,6 +1106,35 @@ static void UploadStale(int x0, int y0, int x1, int y1) {
     }
 }
 
+// Queues a copy of the w x h pixels at (sx, sy) of the render target to
+// (dx, dy) of a texture of the same size and format, or of the render target
+// itself, between the draws before and after it. All multiples of 8. The
+// render target is up to date there.
+static void GpuCopy(C3D_Tex* to, int sx, int sy, int dx, int dy, int w, int h) {
+    BeginFrame();
+    if (copies == MAX_COPIES) {
+        fs.forced_flushes++;
+        SyncGpu();
+        BeginFrame();
+    }
+    copies++;
+    FlushBatch();
+    // Both are tiled: strips of 8 rows, w / 8 tiles of 128 bytes to copy and
+    // the rest to skip in each. The last rows of the image come first.
+    const u32 strip = (u32)w / 8 * 128;
+    const u32 dim = GX_BUFFER_DIM(strip >> 4, (VRAM_W / 8 * 128 - strip) >> 4);
+    const u16* src = (const u16*)vram_tex.data +
+                     Tc_TileAt((u32)sx, (u32)(sy + h - 8), VRAM_W, VRAM_H);
+    u16* dst =
+        (u16*)to->data + Tc_TileAt((u32)dx, (u32)(dy + h - 8), VRAM_W, VRAM_H);
+    // splits the frame's commands here, which also writes out what the GPU
+    // still has of the render target in its cache
+    C3D_SyncTextureCopy((ctru_u32*)src, dim, (ctru_u32*)dst, dim,
+                        strip * (u32)h / 8, GX_TRANSFER_RAW_COPY(1));
+    // bind the texture again: that drops what the GPU has cached of it
+    state_valid = false;
+}
+
 // What a primitive is, apart from its vertices.
 typedef struct {
     bool textured, raw, semi, dither;
@@ -1053,12 +1143,63 @@ typedef struct {
     // lie outside 0 to 255, where they wrap
     int x0, y0, x1, y1;
     int u0, v0, u1, v1;
+    // set by BeginPrim: it samples page_tex, where its page starts at
+    // (page_x, page_y)
+    bool from_page;
+    int page_x, page_y;
 } Prim;
+
+// Whether the primitive samples a 15-bit page that the GPU drew into. If it
+// does, page_tex gets the pixels.
+static bool PreparePage(Prim* m) {
+    if (!(m->tpage & 0x100) || twin || mask_set || mask_check || m->u0 < 0 ||
+        m->v0 < 0 || m->u1 > 255 || m->v1 > 255) {
+        return false;
+    }
+    m->page_x = (m->tpage & 15) * 64;
+    m->page_y = (m->tpage >> 4 & 1) * 256;
+    const int x0 = m->page_x + m->u0, x1 = m->page_x + m->u1;
+    const int y0 = m->page_y + m->v0, y1 = m->page_y + m->v1;
+    if (x1 >= VRAM_W || !RectDirty(x0, y0, x1 - x0 + 1, y1 - y0 + 1)) {
+        return false;
+    }
+    const u64 columns = BlockColumns(x0, x1);
+    u64 missing = 0;
+    for (int by = y0 / TC_VBLOCK; by <= y1 / TC_VBLOCK; by++) {
+        missing |= columns & ~page_ready[by];
+    }
+    if (!missing) {
+        return true;
+    }
+    // The other primitives that sample this page will want the rest of it:
+    // copy the box around everything the GPU drew there and this one needs.
+    const u64 page = BlockColumns(m->page_x, MIN(m->page_x + 256, VRAM_W) - 1);
+    int by0 = y0 / TC_VBLOCK, by1 = y1 / TC_VBLOCK;
+    u64 box = columns;
+    for (int by = m->page_y / TC_VBLOCK; by < (m->page_y + 256) / TC_VBLOCK;
+         by++) {
+        const u64 drawn = page & gpu_ahead[by] & ~page_ready[by];
+        if (drawn) {
+            box |= drawn;
+            by0 = MIN(by0, by);
+            by1 = MAX(by1, by);
+        }
+    }
+    const int px0 = Tc_LowBit(box) * TC_VBLOCK;
+    const int px1 = (Tc_HighBit(box) + 1) * TC_VBLOCK;
+    const int py0 = by0 * TC_VBLOCK, py1 = (by1 + 1) * TC_VBLOCK;
+    UploadStale(px0, py0, px1 - 1, py1 - 1);
+    GpuCopy(&page_tex, px0, py0, px0, py0, px1 - px0, py1 - py0);
+    for (int by = by0; by <= by1; by++) {
+        page_ready[by] |= BlockColumns(px0, px1 - 1);
+    }
+    return true;
+}
 
 // Gets everything ready for up to 6 vertices of the primitive: room, its
 // texture, and the VRAM blocks it draws over. Returns the number of passes it
 // needs, 0 when nothing of it is drawn.
-static int BeginPrim(const Prim* m, DrawState passes[2]) {
+static int BeginPrim(Prim* m, DrawState passes[2]) {
     int x0 = m->x0, y0 = m->y0, x1 = m->x1, y1 = m->y1;
     if (!ClipToArea(&x0, &y0, &x1, &y1)) {
         return 0;
@@ -1076,8 +1217,17 @@ static int BeginPrim(const Prim* m, DrawState passes[2]) {
     // Room first: a flush after FindTexture would start a frame in which the
     // slot is not marked as sampled, and could be given away. Flushes inside
     // FindTexture leave a new frame with plenty of room.
+    m->from_page = m->textured && PreparePage(m);
     Reserve(6 * 2);
-    if (m->textured) {
+    if (m->from_page) {
+        // both classes, whatever is there: the CPU doesn't know the texels
+        s.tex = TEX_PAGE;
+        passes[1] = s;
+        passes[1].pass = PASS_STP;
+        n = 2;
+        s.pass = PASS_NOSTP;
+        s.blend = BLEND_NONE;
+    } else if (m->textured) {
         // UVs outside 0 to 255 wrap: decode the whole width or height then
         const bool wrap_u = m->u0 < 0 || m->u1 > 255;
         const bool wrap_v = m->v0 < 0 || m->v1 > 255;
@@ -1107,7 +1257,7 @@ static int BeginPrim(const Prim* m, DrawState passes[2]) {
     }
     passes[0] = s;
     ApplyScissor();
-    NoteGpuWrite(x0, y0, x1, y1);
+    NoteGpuBlocks(x0, y0, x1, y1);
     return n;
 }
 
@@ -1150,9 +1300,13 @@ static void EmitPolygon(PVert* p, int n, bool poly, bool textured, bool raw,
     int du = 0, dv = 0;
     if (textured) {
         for (int i = 0; i < n && !raw; i++) {
-            p[i].r = ModulateColor(p[i].r);
-            p[i].g = ModulateColor(p[i].g);
-            p[i].b = ModulateColor(p[i].b);
+            p[i].r = ModulateColor(p[i].r, m.from_page);
+            p[i].g = ModulateColor(p[i].g, m.from_page);
+            p[i].b = ModulateColor(p[i].b, m.from_page);
+        }
+        for (int i = 0; i < n && m.from_page; i++) {
+            p[i].u += m.page_x;
+            p[i].v += m.page_y;
         }
         UvShift(&p[0], &p[1], &p[2], &du, &dv);
     }
@@ -1352,18 +1506,22 @@ static int PushRect(u_long* words, int max_len, int code) {
         return at;
     }
     // sprites are not dithered (sdl3_software.c's RasterSprite)
-    const Prim m = {textured, raw, semi,        false,       cur_tpage,
-                    clut,     o.x, o.y,         o.x + w - 1, o.y + h - 1,
-                    o.u,      o.v, o.u + w - 1, o.v + h - 1};
+    Prim m = {textured, raw, semi,        false,       cur_tpage,
+              clut,     o.x, o.y,         o.x + w - 1, o.y + h - 1,
+              o.u,      o.v, o.u + w - 1, o.v + h - 1};
     DrawState passes[2];
     const int n_passes = BeginPrim(&m, passes);
     if (!n_passes) {
         return at;
     }
     if (textured && !raw) {
-        o.r = ModulateColor(o.r);
-        o.g = ModulateColor(o.g);
-        o.b = ModulateColor(o.b);
+        o.r = ModulateColor(o.r, m.from_page);
+        o.g = ModulateColor(o.g, m.from_page);
+        o.b = ModulateColor(o.b, m.from_page);
+    }
+    if (m.from_page) {
+        o.u += m.page_x;
+        o.v += m.page_y;
     }
     // what UvShift gives for one texel a pixel
     const int du = textured ? 1 - (SUBPX / 2 - POLY_BIAS_X) : 0;
@@ -1428,6 +1586,7 @@ static void NoteCpuWrite(int x, int y, int w, int h) {
         u64 shared = columns & gpu_ahead[by] & ~covered;
         gpu_ahead[by] &= ~covered;
         cpu_ahead[by] |= columns & ~shared;
+        page_ready[by] &= ~columns;
         // The rest of these blocks is only on the GPU.
         const int row0 = MAX(y - by * TC_VBLOCK, 0);
         const int row1 = MIN(y + h - by * TC_VBLOCK, TC_VBLOCK);
@@ -1525,9 +1684,9 @@ void Draw_ClearImage(RECT* rect, u_char r, u_char g, u_char b) {
     area_y1 = sy1;
 
     Tc_NoteWrite(&tc, x, y, w, h);
-    for (int by = y / TC_VBLOCK; !mask_check && by <= (y + h - 1) / TC_VBLOCK;
-         by++) {
-        const u64 covered = CoveredBlocks(by, x, y, w, h);
+    for (int by = y / TC_VBLOCK; by <= (y + h - 1) / TC_VBLOCK; by++) {
+        const u64 covered = mask_check ? 0 : CoveredBlocks(by, x, y, w, h);
+        page_ready[by] &= ~BlockColumns(x, x + w - 1);
         gpu_ahead[by] &= ~covered;
         cpu_ahead[by] &= ~covered;
         for (u64 c = covered; c; c &= c - 1) {
@@ -1589,6 +1748,15 @@ void Draw_MoveImage(RECT* rect, unsigned int x, unsigned int y) {
         return;
     }
     if (RectDirty(src_x, src_y, w, h)) {
+        const bool apart = src_x + w <= dst_x || dst_x + w <= src_x ||
+                           src_y + h <= dst_y || dst_y + h <= src_y;
+        if (apart && !((src_x | src_y | dst_x | dst_y | w | h) & 7)) {
+            UploadStale(src_x, src_y, src_x + w - 1, src_y + h - 1);
+            UploadStale(dst_x, dst_y, dst_x + w - 1, dst_y + h - 1);
+            GpuCopy(&vram_tex, src_x, src_y, dst_x, dst_y, w, h);
+            NoteGpuBlocks(dst_x, dst_y, dst_x + w - 1, dst_y + h - 1);
+            return;
+        }
         Readback();
     }
     for (int row = 0; row < h; row++) {
