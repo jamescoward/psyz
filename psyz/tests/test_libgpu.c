@@ -1668,6 +1668,44 @@ ZTEST(gpu, sprite_wraps_in_its_page) {
     }
 }
 
+// Colours that change by an uneven step from pixel to pixel: the PS1 takes the
+// nearest level, and then its top 5 bits.
+ZTEST(gpu, shaded_colors_round) {
+    zskip_targets("ppsspp"); // subpixel vertex emulation broken
+    TEST_PRIMS(POLY_G4, poly, 1);
+    zimage frame;
+    int wrong = 0;
+
+    setPolyG4(poly);
+    setXYWH(poly, 64, 64, 48, 48);
+    setRGB0(poly, 0, 0, 250);
+    setRGB1(poly, 250, 0, 250);
+    setRGB2(poly, 0, 130, 250);
+    setRGB3(poly, 250, 130, 250);
+    SetDrawMode(&cdb->drmode[0], 0, 0, 0, NULL);
+    DrawList(&cdb->drmode[0], poly, NULL);
+    VSync(0);
+    PutDispEnv(&cdb->disp);
+    frame = zimage_frontbuffer();
+    zassert_s32_eq(SCREEN_WIDTH, frame.width);
+    for (int y = 0; y < 48; y++) {
+        for (int x = 0; x < 48; x++) {
+            const int r = (x * 250 * 2 + 48) / 96;
+            const int g = (y * 130 * 2 + 48) / 96;
+            const u_short expected = r >> 3 | g >> 3 << 5 | 250 >> 3 << 10;
+            const u_short actual = FramePixel(&frame, 64 + x, 64 + y);
+#ifdef __3DS__
+            // its colours are those 1/8 pixel to the right
+            wrong += !IsColor(expected, actual);
+#else
+            wrong += actual != expected;
+#endif
+        }
+    }
+    zimage_free(&frame);
+    zexpect_s32_eq(0, wrong);
+}
+
 // Textures stretched and shrunk by an uneven factor: the PS1 takes the texel
 // half a texel on from the coordinates at the pixel's corner.
 ZTEST(gpu, scaled_texture_texels) {
