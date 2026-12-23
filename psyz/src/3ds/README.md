@@ -104,7 +104,8 @@ many bytes in debug builds; release builds are unchanged.
   for bit, and its alpha bit is the PS1 mask bit. The display area is scaled
   onto the 400x240 top screen at VSync: 4:3 by default, or square pixels with
   `PSYZ_ASPECT_SQUARE`. A 320x240 game shows 1:1 with nearest filtering;
-  other sizes are filtered bilinearly.
+  other sizes are filtered bilinearly. A display with fewer lines
+  (`DISPENV.screen.h`) shows that many, with a border above and below.
 * **Textures are decoded on the CPU.** The PICA200 has no paletted textures
   and no fragment shader, so 4-bit and 8-bit pages are expanded through their
   CLUT on the CPU. The page, depth, CLUT and texture window form the key, and

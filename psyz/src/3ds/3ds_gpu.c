@@ -153,6 +153,9 @@ static int disp_x, disp_y;
 static int game_w = 320, game_h = 240;
 static bool display_rgb24;
 static int disp_range_w;
+// Scanlines between the display's vertical range (DISPENV.screen.h): fewer
+// than game_h show as many lines of VRAM, as in sdl3_gpu.c.
+static int disp_lines = 240;
 
 static PsyzVsyncMode vsync_mode = PSYZ_VSYNC_AUTO;
 static PsyzDitherMode dither_mode = PSYZ_DITHER_AUTO;
@@ -1419,8 +1422,7 @@ void Draw_DisplayHorizontalRange(unsigned int start, unsigned int end) {
 }
 
 void Draw_DisplayVerticalRange(unsigned int start, int unsigned end) {
-    (void)start;
-    (void)end;
+    disp_lines = end > start ? (int)(end - start) : 1;
 }
 
 void Draw_SetDisplayMode(DisplayMode* mode) {
@@ -1478,6 +1480,11 @@ void Draw_SetMask(int bit0, int bit1) {
 
 // ===== presenting =====
 
+// Lines of VRAM the display shows.
+static int ShownLines(void) {
+    return MIN(disp_lines * (game_h > 256 ? 2 : 1), game_h);
+}
+
 // Top screen rectangle showing the PS1 display area.
 static void PresentRect(int* x, int* y, int* w, int* h) {
     VideoLayoutIn in = {0};
@@ -1485,8 +1492,9 @@ static void PresentRect(int* x, int* y, int* w, int* h) {
     in.aspect = aspect_mode;
     in.range_w = disp_range_w;
     int shown = (int)VideoLayout_ShownWidth(&in, in.fb);
-    // the game height fills the screen height
-    int ph = TOP_H;
+    // the whole mode's height fills the screen height, and a shorter display
+    // leaves a border above and below
+    int ph = ShownLines() * TOP_H / game_h;
     int pw = shown * TOP_H / game_h;
     if (pw > TOP_W) {
         ph = ph * TOP_W / pw;
@@ -1506,7 +1514,7 @@ static bool UpdateRgb24(void) {
         LOG_ONCE("no memory for the 24-bit display");
         return false;
     }
-    int w = MIN(game_w, VRAM_W), h = MIN(game_h, VRAM_H);
+    int w = MIN(game_w, VRAM_W), h = ShownLines();
     if (RectDirty(disp_x, disp_y, (w * 3 + 1) / 2, h)) {
         Readback();
     }
@@ -1544,7 +1552,8 @@ static void Present(void) {
         s.tex = rgb24 ? TEX_RGB24 : TEX_VRAM;
         s.raw = true;
         s.pass = PASS_ALL;
-        s.linear = w != game_w || h != game_h;
+        const int lines = ShownLines();
+        s.linear = w != game_w || h != lines;
         state_valid = false; // the target changed
         ApplyState(&s);
         // the colour is the texel as is: alpha (the mask bit) must not show
@@ -1557,7 +1566,7 @@ static void Present(void) {
             q[i].x = x + (i & 1 ? w : 0);
             q[i].y = y + (i & 2 ? h : 0);
             q[i].u = sx + (i & 1 ? game_w : 0);
-            q[i].v = sy + (i & 2 ? game_h : 0);
+            q[i].v = sy + (i & 2 ? lines : 0);
             q[i].r = q[i].g = q[i].b = 0xFF;
         }
         if (vused + 6 <= vcap) {
@@ -1796,15 +1805,15 @@ unsigned char* Psyz_VideoAllocCapturedFrame(int* w, int* h) {
     }
     Readback();
     *w = game_w;
-    *h = game_h;
+    *h = ShownLines();
     if (!display_rgb24) {
-        return AllocRgb888(disp_x, disp_y, game_w, game_h);
+        return AllocRgb888(disp_x, disp_y, *w, *h);
     }
-    unsigned char* out = malloc((size_t)game_w * game_h * 3);
+    unsigned char* out = malloc((size_t)*w * *h * 3);
     if (!out) {
         return NULL;
     }
-    for (int j = 0; j < game_h; j++) {
+    for (int j = 0; j < *h; j++) {
         const u16* row = &shadow[((disp_y + j) & (VRAM_H - 1)) * VRAM_W];
         for (int i = 0; i < game_w * 3; i++) {
             u16 hw = row[(disp_x + i / 2) & (VRAM_W - 1)];
