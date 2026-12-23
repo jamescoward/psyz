@@ -131,15 +131,20 @@ static void ExpandClut(const uint16_t* vram, const TcKey* k, uint32_t* out) {
     c = TEXEL(x);                                                              \
     row[at] = c;                                                               \
     seen |= c;                                                                 \
-    edge |= c ^ (c >> 1);
+    edge |= c ^ (c >> 1)
 #define DECODE_TILE(LOAD_ROW)                                                  \
     for (int y = 0; y < 8; y++, src += TC_VRAM_W) {                            \
         uint32_t* row = &tile[tile_order[y * 8]];                              \
         uint32_t c;                                                            \
         LOAD_ROW;                                                              \
-        PUT(0, 0)                                                              \
-        PUT(1, 1) PUT(4, 2) PUT(5, 3) PUT(16, 4) PUT(17, 5) PUT(20, 6)         \
-            PUT(21, 7)                                                         \
+        PUT(0, 0);                                                             \
+        PUT(1, 1);                                                             \
+        PUT(4, 2);                                                             \
+        PUT(5, 3);                                                             \
+        PUT(16, 4);                                                            \
+        PUT(17, 5);                                                            \
+        PUT(20, 6);                                                            \
+        PUT(21, 7);                                                            \
     }
 
 // clut: from ExpandClut, unused for 15-bit pages and with a texture window.
