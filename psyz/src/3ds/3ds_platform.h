@@ -41,4 +41,8 @@ void Psyz_3dsAudioStats(
 void Psyz_3dsGpuShutdown(void);
 void Psyz_3dsAudioShutdown(void);
 
+// A thread could not be stopped for the end of the program: the process then
+// ends without giving its heap back first, where the thread's stack is.
+void Psyz_3dsThreadLeft(void);
+
 #endif

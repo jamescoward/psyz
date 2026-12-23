@@ -604,8 +604,10 @@ static int ServiceTimers(uint32_t* deadline_us) {
     return triggered;
 }
 
+static volatile int irq_thread_quit;
+
 static void IrqThread(void) {
-    for (;;) {
+    while (!irq_thread_quit) {
         uint32_t deadline;
         int timed = ServiceTimers(&deadline);
         if (!PostedDeadline(timed, &deadline)) {
@@ -616,6 +618,13 @@ static void IrqThread(void) {
         if (left > 0) {
             Psyz_OsBellWait(bell_irq, (uint32_t)left);
         }
+    }
+}
+
+void Psyz_KernelStopIrqThread(void) {
+    if (irq_thread_state > 0) {
+        irq_thread_quit = 1;
+        Psyz_OsBellRing(bell_irq);
     }
 }
 

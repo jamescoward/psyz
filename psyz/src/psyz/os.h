@@ -27,4 +27,8 @@ void Psyz_OsBellWait(void* bell, uint32_t timeout_us);
 // Returns 0 on success, -1 when the host cannot run threads.
 int Psyz_OsThreadStart(void (*fn)(void), const char* name);
 
+// kernel.c: makes the interrupt thread return from its function, for hosts
+// where the process cannot end while it runs. It does not wait for that.
+void Psyz_KernelStopIrqThread(void);
+
 #endif

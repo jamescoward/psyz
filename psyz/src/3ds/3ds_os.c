@@ -84,7 +84,41 @@ static const devoptab_t* console_dev; // the bottom screen console
 static void FlushStdoutLine(void);
 static void WatchSuspend(void);
 
+// The interrupt thread, whose stack is in the heap. libctru gives the heap back
+// before the process ends, and a thread that wakes up in between crashes.
+static Thread irq_thread;
+static ctru_u32 irq_thread_id;
+static bool thread_left;
+
+void Psyz_3dsThreadLeft(void) { thread_left = true; }
+
+static void StopIrqThread(void) {
+    ctru_u32 self = 0;
+    svcGetThreadId(&self, CUR_THREAD_HANDLE);
+    if (self == irq_thread_id) { // one of the game's callbacks ends the program
+        thread_left = true;
+        return;
+    }
+    if (!irq_thread) {
+        return;
+    }
+    Psyz_KernelStopIrqThread();
+    // It may wait for a lock that this thread holds, so not for ever. A
+    // timeout is a positive result, which R_SUCCEEDED takes for success.
+    if (threadJoin(irq_thread, 1000000000ULL) != 0) {
+        WARNF("the interrupt thread doesn't stop");
+        thread_left = true;
+        return;
+    }
+    threadFree(irq_thread);
+    irq_thread = NULL;
+}
+
+extern void (*__system_retAddr)(void);
+void __appExit(void);
+
 static void Shutdown(void) {
+    StopIrqThread();
     fflush(stdout);
     FlushStdoutLine();
     Psyz_3dsGpuShutdown();
@@ -96,6 +130,12 @@ static void Shutdown(void) {
     romfsExit();
     irrstExit();
     gfxExit();
+    if (thread_left && !__system_retAddr) {
+        // the kernel ends the threads and frees the memory in one go
+        fflush(NULL);
+        __appExit();
+        svcExitProcess();
+    }
 }
 
 // The data folder is the .3dsx's folder on the SD card, where libctru already
@@ -352,6 +392,7 @@ int Psyz_3dsMainPriority(void) {
 
 static void ThreadEntry(void* arg) {
     void (*fn)(void) = (void (*)(void))arg;
+    svcGetThreadId(&irq_thread_id, CUR_THREAD_HANDLE);
     fn();
 }
 
@@ -361,8 +402,9 @@ int Psyz_OsThreadStart(void (*fn)(void), const char* name) {
     if (prio < 0x18) {
         prio = 0x18;
     }
-    Thread t = threadCreate(ThreadEntry, (void*)fn, 16 * 1024, prio, -2, true);
-    if (!t) {
+    irq_thread =
+        threadCreate(ThreadEntry, (void*)fn, 16 * 1024, prio, -2, false);
+    if (!irq_thread) {
         WARNF("cannot start thread %s", name);
         return -1;
     }
