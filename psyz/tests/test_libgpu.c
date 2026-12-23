@@ -1560,6 +1560,51 @@ ZTEST(gpu, untextured_transp_poly_take_abr_from_drawenv) {
     ASSERT_FRAME("abr_untextured", 0, 1.0f);
 }
 
+// A sprite that runs past its page's right and bottom edges goes on from the
+// left and the top.
+ZTEST(gpu, sprite_wraps_in_its_page) {
+    static u_short corner[8 * 8];
+    static const u_short colors[4] = {0x001F, 0x03E0, 0x7C00, 0x7FFF};
+    TEST_PRIMS(SPRT, sprt, 1);
+    zimage frame;
+    int i, wrong = 0;
+
+    // sdl3_gpu's shaders stop at the page's edges
+    if (!ztest_is_target("ps1;3ds;psp") && Psyz_VideoSetSoftwareRenderer(1)) {
+        zskip("not implemented");
+    }
+    for (i = 0; i < 4; i++) {
+        RECT rect = {i & 1 ? 640 : 640 + 248, i & 2 ? 256 : 256 + 248, 8, 8};
+        for (int j = 0; j < LEN(corner); j++) {
+            corner[j] = colors[i];
+        }
+        LoadImage(&rect, (u_long*)corner);
+        DrawSync(0);
+    }
+    PutDrawEnv(&cdb->draw);
+    setSprt(sprt);
+    setRGB0(sprt, 0x80, 0x80, 0x80);
+    setXY0(sprt, 64, 64);
+    setWH(sprt, 16, 16);
+    setUV0(sprt, 248, 248);
+    SetDrawMode(&cdb->drmode[0], 0, 0, getTPage(2, 0, 640, 256), NULL);
+    DrawList(&cdb->drmode[0], sprt, NULL);
+    VSync(0);
+    PutDispEnv(&cdb->disp);
+    frame = zimage_frontbuffer();
+    zassert_s32_eq(SCREEN_WIDTH, frame.width);
+    for (i = 0; i < 16 * 16; i++) {
+        const int part = (i % 16 >= 8 ? 1 : 0) + (i / 16 >= 8 ? 2 : 0);
+        wrong += !IsColor(
+            colors[part], FramePixel(&frame, 64 + i % 16, 64 + i / 16));
+    }
+    zimage_free(&frame);
+    zexpect_s32_eq(0, wrong);
+    if (!ztest_is_target("ps1;3ds;psp")) {
+        Psyz_VideoSetSoftwareRenderer(0);
+    }
+}
+
 // Textures stretched and shrunk by an uneven factor: the PS1 takes the texel
 // half a texel on from the coordinates at the pixel's corner.
 ZTEST(gpu, scaled_texture_texels) {
