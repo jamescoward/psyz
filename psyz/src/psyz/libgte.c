@@ -1224,6 +1224,7 @@ static void NCCS(unsigned int cmd) {
     NCCS_CORE(sf, lm, V0);
     FLAG_UPDATE_ERROR();
 }
+
 // One row of the light matrix times a vector, as MAC (shifted right by 12) and
 // clamped to 0..7FFF. The three products can't overflow the PS1's 44 bits.
 #define LIGHT_ROW(out, row, x, y, z, bit, f)                                   \
