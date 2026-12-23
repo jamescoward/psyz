@@ -607,6 +607,69 @@ ZTEST(gpu, move_drawn_pixels) {
     zimage_free(&frame);
 }
 
+static void SetMaskBits(DR_STP* p, int bits) {
+    setlen(p, 2);
+    p->code[0] = 0xE6000000 | bits;
+    p->code[1] = 0;
+}
+
+// Moves and loads set bit 15 of what they write while GP0(E6h) says so, and
+// leave pixels that have it alone.
+ZTEST(gpu, transfers_follow_the_mask_settings) {
+    static const int sources[2][2] = {{64, 64}, {67, 66}};
+    static u_short line[4] = {0x1111, 0x9111, 0x1111, 0x1111};
+    TEST_PRIMS(DR_STP, masks, 2);
+    TEST_PRIMS(DR_MOVE, move, 1);
+    RECT page = {0, 0, 256, 240}, loaded = {200, 8, 4, 1};
+    int i;
+
+    if (!ztest_is_target("ps1;3ds") && Psyz_VideoSetSoftwareRenderer(1)) {
+        zskip("the mask bit is not implemented");
+    }
+    ClearImage(&page, 0, 0, 0);
+    PutDrawEnv(&cdb->draw);
+    for (i = 0; i < 2; i++) { // on whole tiles of the 3DS's GPU and off them
+        RECT rect = {(short)sources[i][0], (short)sources[i][1], 8, 8};
+        const int x = 128 + i * 32;
+        DrawTileAt(64, 64, 0xF8, 0, 0, 0);
+        SetMaskBits(&masks[0], 1);
+        SetMaskBits(&masks[1], 0);
+        SetDrawMove(move, &rect, x, 64);
+        DrawList(&masks[0], move, &masks[1]);
+        zexpect_u16_eq(0x001F, PixelAt(rect.x, rect.y));
+        zexpect_u16_eq(0x801F, PixelAt(x, 64));
+        zexpect_u16_eq(0x801F, PixelAt(x + 7, 71));
+        zexpect_u16_eq(0, PixelAt(x + 8, 64));
+
+        // over those and the pixels beside them
+        DrawTileAt(64, 64, 0, 0xF8, 0, 0);
+        SetMaskBits(&masks[0], 2);
+        SetDrawMove(move, &rect, x + 4, 64);
+        DrawList(&masks[0], move, &masks[1]);
+        zexpect_u16_eq(0x801F, PixelAt(x + 7, 64));
+        zexpect_u16_eq(0x03E0, PixelAt(x + 8, 64));
+    }
+    SetMaskBits(&masks[0], 1);
+    DrawPrim(&masks[0]);
+    LoadImage(&loaded, (u_long*)line);
+    DrawSync(0);
+    zexpect_u16_eq(0x9111, PixelAt(200, 8));
+    SetMaskBits(&masks[0], 2);
+    DrawPrim(&masks[0]);
+    line[0] = 0x2222;
+    LoadImage(&loaded, (u_long*)line);
+    DrawSync(0);
+    zexpect_u16_eq(0x9111, PixelAt(200, 8));
+    SetMaskBits(&masks[0], 0);
+    DrawPrim(&masks[0]);
+    LoadImage(&loaded, (u_long*)line);
+    DrawSync(0);
+    zexpect_u16_eq(0x2222, PixelAt(200, 8));
+    if (!ztest_is_target("ps1;3ds")) {
+        Psyz_VideoSetSoftwareRenderer(0);
+    }
+}
+
 // Images inside an ordering table: a palette that changes between two sprites
 // that use it, then an odd number of pixels.
 ZTEST(gpu, load_image_in_ordering_table) {

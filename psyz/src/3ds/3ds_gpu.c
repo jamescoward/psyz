@@ -1028,8 +1028,8 @@ static void AllocStage(int n, int* x, int* y) {
 }
 
 // Gets ready for EmitCopy from tex to the render target: a copy, not a draw, so
-// no draw area and no mask (as sdl3_software.c).
-static void BeginCopy(int tex) {
+// no draw area. masked: the mask settings apply.
+static void BeginCopy(int tex, bool masked) {
     const int sx0 = area_x0, sy0 = area_y0, sx1 = area_x1, sy1 = area_y1;
     area_x0 = area_y0 = 0;
     area_x1 = VRAM_W - 1;
@@ -1043,6 +1043,8 @@ static void BeginCopy(int tex) {
     s.tex = (s8)tex;
     s.raw = true;
     s.pass = PASS_ALL;
+    s.set_mask = masked && mask_set;
+    s.check_mask = masked && mask_check;
     ApplyState(&s);
 }
 
@@ -1086,7 +1088,7 @@ static void UploadBlocks(int bx, int by, int n, int x0, int x1, unsigned rows) {
             Tc_TileFromPs1(dst, src + i, VRAM_W);
         }
     }
-    BeginCopy(TEX_STAGE);
+    BeginCopy(TEX_STAGE, false);
     while (rows) {
         const int first = __builtin_ctz(rows);
         const int end = first + __builtin_ctz(~(rows >> first));
@@ -1748,6 +1750,21 @@ void Draw_ClearImage(RECT* rect, u_char r, u_char g, u_char b) {
     }
 }
 
+// Writes pixels as a transfer does: the mask settings apply to it.
+static void CopyRow(u16* dst, const u16* src, int w) {
+    if (!mask_set && !mask_check) {
+        memmove(dst, src, (size_t)w * sizeof(u16));
+        return;
+    }
+    u16 row[VRAM_W];
+    memcpy(row, src, (size_t)w * sizeof(u16)); // they may overlap
+    for (int i = 0; i < w; i++) {
+        if (!mask_check || !(dst[i] & 0x8000)) {
+            dst[i] = row[i] | (mask_set ? 0x8000 : 0);
+        }
+    }
+}
+
 void Draw_LoadImage(RECT* rect, u_long* p) {
     int x, y, w, h;
     if (!is_init && !InitPlatform()) {
@@ -1756,11 +1773,13 @@ void Draw_LoadImage(RECT* rect, u_long* p) {
     if (!ClipRect(rect, &x, &y, &w, &h)) {
         return;
     }
+    if (mask_check) {
+        Readback(x, y, w, h);
+    }
     const u16* src = (const u16*)p;
     for (int j = 0; j < h; j++) {
-        memcpy(&shadow[(y + j) * VRAM_W + x],
-               &src[(y + j - rect->y) * rect->w + (x - rect->x)],
-               (size_t)w * sizeof(u16));
+        CopyRow(&shadow[(y + j) * VRAM_W + x],
+                &src[(y + j - rect->y) * rect->w + (x - rect->x)], w);
     }
     NoteCpuWrite(x, y, w, h);
 }
@@ -1804,7 +1823,8 @@ void Draw_MoveImage(RECT* rect, unsigned int x, unsigned int y) {
         if (apart) {
             UploadStale(src_x, src_y, src_x + w - 1, src_y + h - 1);
             UploadStale(dst_x, dst_y, dst_x + w - 1, dst_y + h - 1);
-            if (!((src_x | src_y | dst_x | dst_y | w | h) & 7)) {
+            if (!mask_set && !mask_check &&
+                !((src_x | src_y | dst_x | dst_y | w | h) & 7)) {
                 GpuCopy(&vram_tex, src_x, src_y, dst_x, dst_y, w, h);
             } else {
                 // by way of page_tex: the tiles around it, then its pixels
@@ -1812,7 +1832,7 @@ void Draw_MoveImage(RECT* rect, unsigned int x, unsigned int y) {
                 const int x1 = (src_x + w + 7) & ~7, y1 = (src_y + h + 7) & ~7;
                 Reserve(6);
                 GpuCopy(&page_tex, x0, y0, x0, y0, x1 - x0, y1 - y0);
-                BeginCopy(TEX_COPY);
+                BeginCopy(TEX_COPY, true);
                 EmitCopy(dst_x, dst_y, dst_x + w, dst_y + h, src_x - dst_x,
                          src_y - dst_y);
             }
@@ -1821,10 +1841,12 @@ void Draw_MoveImage(RECT* rect, unsigned int x, unsigned int y) {
         }
         Readback(src_x, src_y, w, h);
     }
+    if (mask_check) {
+        Readback(dst_x, dst_y, w, h);
+    }
     for (int row = 0; row < h; row++) {
-        memmove(&shadow[(dst_y + row) * VRAM_W + dst_x],
-                &shadow[(src_y + row) * VRAM_W + src_x],
-                (size_t)w * sizeof(u16));
+        CopyRow(&shadow[(dst_y + row) * VRAM_W + dst_x],
+                &shadow[(src_y + row) * VRAM_W + src_x], w);
     }
     NoteCpuWrite(dst_x, dst_y, w, h);
 }

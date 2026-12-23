@@ -387,6 +387,21 @@ static void Software_ClearImage(PS1_RECT* rect, u_char r, u_char g, u_char b) {
     }
 }
 
+// Writes pixels as a transfer does: the mask settings apply to it.
+static void CopyRow(u16* dst, const u16* src, int w) {
+    if (!set_mask_bit && !preserve_masked) {
+        memmove(dst, src, (size_t)w * sizeof(u16));
+        return;
+    }
+    u16 row[VRAM_W];
+    memcpy(row, src, (size_t)w * sizeof(u16)); // they may overlap
+    for (int i = 0; i < w; i++) {
+        if (!preserve_masked || !(dst[i] & 0x8000)) {
+            dst[i] = row[i] | (set_mask_bit ? 0x8000 : 0);
+        }
+    }
+}
+
 static void Software_LoadImage(PS1_RECT* rect, u_long* data) {
     if (rect->w <= 0 || rect->h <= 0) {
         return;
@@ -395,8 +410,8 @@ static void Software_LoadImage(PS1_RECT* rect, u_long* data) {
     if (rect->x >= 0 && rect->y >= 0 && rect->x + rect->w <= VRAM_W &&
         rect->y + rect->h <= VRAM_H) {
         for (int y = 0; y < rect->h; y++) {
-            memcpy(&vram[(rect->y + y) * VRAM_W + rect->x], &src[y * rect->w],
-                   (size_t)rect->w * sizeof(u16));
+            CopyRow(&vram[(rect->y + y) * VRAM_W + rect->x], &src[y * rect->w],
+                    rect->w);
         }
         return;
     }
@@ -405,7 +420,7 @@ static void Software_LoadImage(PS1_RECT* rect, u_long* data) {
             int vx = rect->x + x;
             int vy = rect->y + y;
             if ((unsigned)vx < VRAM_W && (unsigned)vy < VRAM_H) {
-                vram[vy * VRAM_W + vx] = src[y * rect->w + x];
+                CopyRow(&vram[vy * VRAM_W + vx], &src[y * rect->w + x], 1);
             }
         }
     }
@@ -451,8 +466,8 @@ static void Software_MoveImage(PS1_RECT* rect, unsigned int x, unsigned int y) {
         return;
     }
     for (int row = 0; row < h; row++) {
-        memmove(&vram[(dst_y + row) * VRAM_W + dst_x],
-                &vram[(src_y + row) * VRAM_W + src_x], (size_t)w * sizeof(u16));
+        CopyRow(&vram[(dst_y + row) * VRAM_W + dst_x],
+                &vram[(src_y + row) * VRAM_W + src_x], w);
     }
 }
 
