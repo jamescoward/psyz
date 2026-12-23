@@ -154,8 +154,20 @@ TcKey Tc_MakeKey(uint16_t tpage, uint16_t clut, uint32_t twin);
 // row-major), as the software rasterizer's SampleTexture.
 uint16_t Tc_SampleVram(const uint16_t* vram, const TcKey* key, int u, int v);
 
-// Decodes block (bx, by) of the page into dst, a tiled 256x256 RGBA8
-// surface. Returns the classes found: bit 0 opaque texels, bit 1 STP texels.
+// Decoded pages lie side by side and on top of each other in tiled RGBA8
+// textures TC_TEXTURE_SIZE texels square. A page starts at its first tile in
+// memory, the one at its bottom left. This is the index from there of the 8x8
+// tile that holds texels (x .. x + 7, y .. y + 7), multiples of 8, y = 0 at the
+// top.
+#define TC_TEXTURE_SIZE 1024
+static inline uint32_t Tc_PageTileAt(uint32_t x, uint32_t y) {
+    return (((TC_PAGE_SIZE - 1u - y) >> 3) * (TC_TEXTURE_SIZE >> 3) +
+            (x >> 3)) *
+           64u;
+}
+
+// Decodes block (bx, by) of the page into dst, where it starts. Returns the
+// classes found: bit 0 opaque texels, bit 1 STP texels.
 #define TC_HAS_OPAQUE 1u
 #define TC_HAS_STP 2u
 unsigned Tc_DecodeBlock(
@@ -203,6 +215,7 @@ void Tc_BlendRect(uint16_t* vram, const TcRect* rect, uint16_t color, int mode);
 typedef struct {
     TcKey key;
     bool valid;
+    bool kept; // it has an earlier CLUT of a key that another slot now holds
     uint64_t decoded;         // blocks that hold texels
     uint64_t current;         // those that match VRAM as of current_version
     uint32_t current_version; // VRAM version
@@ -218,10 +231,15 @@ typedef struct {
     uint8_t classes[TC_BLOCKS];
 } TcEntry;
 
+// A game may tint a CLUT more than once a frame, and draw with it each time:
+// the same few CLUTs then come back in every frame. This many slots keep a
+// page with the CLUTs before the last one.
+#define TC_KEPT_CLUTS 3
+
 typedef struct {
     TcEntry slots[TC_SLOTS];
     int n_slots;                // slots in use, up to TC_SLOTS
-    uint32_t* pixels[TC_SLOTS]; // tiled 256x256 RGBA8 surface of each slot
+    uint32_t* pixels[TC_SLOTS]; // where each slot's page starts
     uint32_t block_version[TC_VBLOCKS];
     uint32_t version; // bumped by every VRAM write into a source
     // One bit for each 16x16 block of VRAM that cached texels were decoded
@@ -238,8 +256,8 @@ typedef struct {
     } stats;
 } TcCache;
 
-// pixels[i] must point to TC_PAGE_SIZE * TC_PAGE_SIZE texels each, for the
-// first n_slots slots (1 to TC_SLOTS).
+// pixels[i] is where the page of each of the first n_slots slots (1 to
+// TC_SLOTS) starts in its texture.
 void Tc_Init(TcCache* c, uint32_t* const pixels[TC_SLOTS], int n_slots);
 
 // Records a VRAM write: every block decoded from the rectangle is checked
@@ -267,10 +285,12 @@ uint64_t Tc_Stale(TcCache* c, int slot, const TcKey* key, uint64_t need);
 
 // Brings the stale blocks of key up to date with VRAM. slot is what Tc_Find
 // gave. Returns the slot that has all the blocks in need, which is another one
-// when draws of the current frame still sample texels that had to change, or
+// when draws of the current frame still sample texels that had to change or
+// when the CLUT did, or
 // TC_NO_SLOT when the frame samples every slot: the caller must submit the
-// frame and wait for the GPU, then call Tc_BeginFrame and retry. *written gets
-// the blocks whose texels were written: the caller flushes the data cache.
+// frame and wait for the GPU, then call Tc_BeginFrame and retry from Tc_Find.
+// *written gets the blocks whose texels were written: the caller flushes the
+// data cache.
 int Tc_Refresh(TcCache* c, int slot, const TcKey* key, const uint16_t* vram,
                uint64_t need, uint64_t stale, uint64_t* written);
 
