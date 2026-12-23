@@ -342,7 +342,9 @@ static bool ClipToVram(int* x0, int* y0, int* x1, int* y1) {
     return *x0 <= *x1 && *y0 <= *y1;
 }
 
-// Brings the shadow up to date with the GPU in the blocks of the rectangle.
+// Brings the shadow up to date with the GPU in the rectangle's rows of blocks,
+// if it is behind anywhere in the rectangle. The copy takes whole rows anyway,
+// and what is drawn beside these pixels is often wanted next.
 static void Readback(int x, int y, int w, int h) {
     int x1 = x + w - 1, y1 = y + h - 1;
     if (!ClipToVram(&x, &y, &x1, &y1)) {
@@ -376,12 +378,12 @@ static void Readback(int x, int y, int w, int h) {
     fs.sync_wait += svcGetSystemTick() - t0;
     fs.readbacks++;
     for (int by = by0; by <= by1; by++) {
-        for (u64 left = gpu_ahead[by] & columns; left; left &= left - 1) {
+        for (u64 left = gpu_ahead[by]; left; left &= left - 1) {
             const int bx = __builtin_ctzll(left);
             UntileBlock(bx, by, cpu_rows[by][bx]);
             cpu_rows[by][bx] = 0;
         }
-        gpu_ahead[by] &= ~columns;
+        gpu_ahead[by] = 0;
     }
 }
 
