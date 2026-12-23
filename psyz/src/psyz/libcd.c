@@ -350,7 +350,11 @@ static int data_sector_pushed = 0;
 // Changes whenever a read starts or stops, so a sector delivery can tell
 // whether its callback started another read.
 static int data_read_gen = 0;
-// Sectors owed to CD_cbready, in 1/60ths of a sector.
+// The drive reads 75 or 150 sectors a second by its own clock, and the PS1 shows
+// 59.826 pictures a second (263 lines each). At 60 the stream would fall behind
+// the sound that comes with it, by a sector every 2 seconds at double speed.
+#define VBLANKS_PER_1000_SECONDS 59826
+// Sectors owed to CD_cbready, in 1/VBLANKS_PER_1000_SECONDS of a sector.
 static int data_push_owed = 0;
 
 // Compute the absolute sector of the disc lead-out, used by CdlGetTD with
@@ -1045,11 +1049,11 @@ void Psyz_CdVBlank(void) {
         data_push_owed = 0;
         return;
     }
-    data_push_owed += (CD_mode & CdlModeSpeed) ? 150 : 75;
-    for (owed = data_push_owed / 60; owed > 0; owed--) {
+    data_push_owed += ((CD_mode & CdlModeSpeed) ? 150 : 75) * 1000;
+    for (owed = data_push_owed / VBLANKS_PER_1000_SECONDS; owed > 0; owed--) {
         Psyz_KernelPost(cd_data_ready);
     }
-    data_push_owed %= 60;
+    data_push_owed %= VBLANKS_PER_1000_SECONDS;
 }
 static int CD_command(u_char com, u_char* param, u_char* result, s32 arg3);
 
