@@ -1153,8 +1153,11 @@ static void GpuCopy(C3D_Tex* to, int sx, int sy, int dx, int dy, int w, int h) {
                      Tc_TileAt((u32)sx, (u32)(sy + h - 8), VRAM_W, VRAM_H);
     u16* dst =
         (u16*)to->data + Tc_TileAt((u32)dx, (u32)(dy + h - 8), VRAM_W, VRAM_H);
-    // splits the frame's commands here, which also writes out what the GPU
-    // still has of the render target in its cache
+    // Splits the frame's commands here, which also writes out what the GPU
+    // still has of the render target in its cache. The copy would split them
+    // too, but without flushing the CPU's cache, and EndFrame only flushes the
+    // last part.
+    C3D_FrameSplit(GX_CMDLIST_FLUSH);
     C3D_SyncTextureCopy((ctru_u32*)src, dim, (ctru_u32*)dst, dim,
                         strip * (u32)h / 8, GX_TRANSFER_RAW_COPY(1));
     // bind the texture again: that drops what the GPU has cached of it
