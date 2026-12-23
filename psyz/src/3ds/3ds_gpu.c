@@ -230,6 +230,16 @@ static u32 stats_window_frames;
 static void ApplyScissor(void);
 static void ApplyState(const DrawState* s);
 
+// Writes the CPU's cache out to memory before the GPU reads it, with the
+// kernel's own call: GSPGPU_FlushDataCache asks the GSP service for it, a round
+// trip each time.
+static void FlushCache(const void* p, u32 size) {
+    if (R_FAILED(svcFlushProcessDataCache(
+            CUR_PROCESS_HANDLE, (u32)(uintptr_t)p, size))) {
+        GSPGPU_FlushDataCache(p, size);
+    }
+}
+
 static void FlushBatch(void) {
     int n = vused - batch_first;
     if (n > 0) {
@@ -282,14 +292,14 @@ static void EndFrame(void) {
     // only the vertices of this frame need it, the textures were flushed
     // when written
     if (vused) {
-        GSPGPU_FlushDataCache(varena, (u32)vused * sizeof(Vtx));
+        FlushCache(varena, (u32)vused * sizeof(Vtx));
     }
     const int stage_rows = stage_y + (stage_x > 0);
     if (stage_rows) {
         // the first rows of the image are the last ones in memory
         const u32 bytes =
             (u32)stage_rows * TC_VBLOCK * VRAM_W * (u32)sizeof(u16);
-        GSPGPU_FlushDataCache(
+        FlushCache(
             (u8*)stage_tex.data + VRAM_W * VRAM_H * sizeof(u16) - bytes, bytes);
     }
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
@@ -637,6 +647,8 @@ static void ApplyTexEnv(const DrawState* s) {
     }
 }
 
+static u16 uv_size[2]; // the texture size the shader's uvscale is for
+
 static void ApplyState(const DrawState* s) {
     if (state_valid && SameState(s, &cur_state)) {
         return;
@@ -650,8 +662,13 @@ static void ApplyState(const DrawState* s) {
             C3D_TexSetFilter(t, f, f);
             C3D_TexSetWrap(t, GPU_REPEAT, GPU_REPEAT);
             C3D_TexBind(0, t);
-            C3D_FVUnifSet(GPU_VERTEX_SHADER, loc_uvscale, 1.0f / t->width,
-                          1.0f / t->height, 0.0f, 0.0f);
+            // most textures are pages of one size, and a uniform is slow to set
+            if (uv_size[0] != t->width || uv_size[1] != t->height) {
+                uv_size[0] = t->width;
+                uv_size[1] = t->height;
+                C3D_FVUnifSet(GPU_VERTEX_SHADER, loc_uvscale, 1.0f / t->width,
+                              1.0f / t->height, 0.0f, 0.0f);
+            }
         } else {
             C3D_TexBind(0, NULL);
         }
@@ -826,6 +843,7 @@ void Psyz_3dsGpuShutdown(void) {
     shaderProgramFree(&program);
     DVLB_Free(shader_dvlb);
     C3D_Fini();
+    uv_size[0] = uv_size[1] = 0; // the next C3D_Init forgets the uniforms
     is_init = false;
 }
 
@@ -885,7 +903,7 @@ static int PrepareTexture(
         if (written >> (by * TC_BLOCKS_PER_ROW) & 0xFF) {
             // a row of blocks is contiguous; the page's last one comes first
             const u32 bytes = TC_PAGE_SIZE * TC_BLOCK * sizeof(u32);
-            GSPGPU_FlushDataCache(
+            FlushCache(
                 (u8*)tc.pixels[slot] + (TC_BLOCKS_PER_ROW - 1 - by) * bytes,
                 bytes);
         }
@@ -2005,7 +2023,7 @@ static bool UpdateRgb24(void) {
                 ((u32)c[0] << 24) | ((u32)c[1] << 16) | ((u32)c[2] << 8) | 0xFF;
         }
     }
-    GSPGPU_FlushDataCache(dst, VRAM_W * VRAM_H * sizeof(u32));
+    FlushCache(dst, VRAM_W * VRAM_H * sizeof(u32));
     return true;
 }
 
