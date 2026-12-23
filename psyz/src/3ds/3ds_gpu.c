@@ -69,12 +69,13 @@
 #define POLY_BIAS_X 6
 #define POLY_BIAS_Y 7
 
-// Texture coordinates are 12.4 fixed point too, see UvShift.
-#define SUBUV 16
+// What a texture coordinate is moved by so that the GPU, which resolves about
+// 1/128 of a texel, never samples just under a whole one. See UvShift.
+#define UV_EPS (1.0f / 64)
 
 typedef struct {
     s16 x, y;
-    s16 u, v;
+    float u, v; // texels
     u8 r, g, b, a;
 } Vtx;
 
@@ -624,9 +625,8 @@ static void ApplyState(const DrawState* s) {
             C3D_TexSetFilter(t, f, f);
             C3D_TexSetWrap(t, GPU_REPEAT, GPU_REPEAT);
             C3D_TexBind(0, t);
-            C3D_FVUnifSet(
-                GPU_VERTEX_SHADER, loc_uvscale, 1.0f / (SUBUV * t->width),
-                1.0f / (SUBUV * t->height), 0.0f, 0.0f);
+            C3D_FVUnifSet(GPU_VERTEX_SHADER, loc_uvscale, 1.0f / t->width,
+                          1.0f / t->height, 0.0f, 0.0f);
         } else {
             C3D_TexBind(0, NULL);
         }
@@ -707,7 +707,7 @@ static bool InitPlatform(void) {
 
     AttrInfo_Init(&attr_info);
     AttrInfo_AddLoader(&attr_info, 0, GPU_SHORT, 2);
-    AttrInfo_AddLoader(&attr_info, 1, GPU_SHORT, 2);
+    AttrInfo_AddLoader(&attr_info, 1, GPU_FLOAT, 2);
     AttrInfo_AddLoader(&attr_info, 2, GPU_UNSIGNED_BYTE, 4);
 
     varena = linearAlloc(VERTEX_BYTES);
@@ -927,12 +927,13 @@ typedef struct {
 } PVert;
 
 // poly: move by POLY_BIAS_X/Y, see SUBPX
-static inline Vtx MakeVtxUv(const PVert* p, bool poly, u8 a, int du, int dv) {
+static inline Vtx MakeVtxUv(
+    const PVert* p, bool poly, u8 a, float du, float dv) {
     Vtx v;
     v.x = (s16)CLAMP(p->x * SUBPX + (poly ? POLY_BIAS_X : 0), -32768, 32767);
     v.y = (s16)CLAMP(p->y * SUBPX + (poly ? POLY_BIAS_Y : 0), -32768, 32767);
-    v.u = (s16)(p->u * SUBUV + du);
-    v.v = (s16)(p->v * SUBUV + dv);
+    v.u = (float)p->u + du;
+    v.v = (float)p->v + dv;
     v.r = p->r;
     v.g = p->g;
     v.b = p->b;
@@ -949,17 +950,14 @@ static inline Vtx MakeVtx(const PVert* p, bool poly, u8 a) {
 // right of and below the corner. That is harmless while u and v grow with x
 // and y, but a mirrored primitive (u falling as x grows) would then sample
 // just under the integer texel and land one texel off. So the triangle's
-// texture plane moves back by its gradient times that offset, plus 1/16
-// texel so that the sample sits just above the exact texel. Results in
-// 1/SUBUV texels.
-static inline int Round(float x) { return (int)(x + (x < 0 ? -0.5f : 0.5f)); }
-
+// texture plane moves back by its gradient times that offset, plus UV_EPS so
+// that the sample sits just above the exact texel. Results in texels.
 static void UvShift(
-    const PVert* a, const PVert* b, const PVert* c, int* du, int* dv) {
+    const PVert* a, const PVert* b, const PVert* c, float* du, float* dv) {
     const float bx = (float)(b->x - a->x), by = (float)(b->y - a->y);
     const float cx = (float)(c->x - a->x), cy = (float)(c->y - a->y);
     const float det = bx * cy - cx * by;
-    *du = *dv = 1;
+    *du = *dv = UV_EPS;
     if (det == 0.0f) {
         return;
     }
@@ -971,12 +969,11 @@ static void UvShift(
     const float guy = (cu * bx - bu * cx) * inv;
     const float gvx = (bv * cy - cv * by) * inv;
     const float gvy = (cv * bx - bv * cx) * inv;
-    // where the centre samples, from the corner, in 1/SUBUV texels per texel
-    // per pixel
-    const float ox = (float)(SUBPX / 2 - POLY_BIAS_X) * SUBUV / SUBPX;
-    const float oy = (float)(SUBPX / 2 - POLY_BIAS_Y) * SUBUV / SUBPX;
-    *du -= Round(gux * ox + guy * oy);
-    *dv -= Round(gvx * ox + gvy * oy);
+    // where the centre samples, from the corner, in pixels
+    const float ox = (float)(SUBPX / 2 - POLY_BIAS_X) / SUBPX;
+    const float oy = (float)(SUBPX / 2 - POLY_BIAS_Y) / SUBPX;
+    *du -= gux * ox + guy * oy;
+    *dv -= gvx * ox + gvy * oy;
 }
 
 // The colour that modulates a texture. The PS1 cuts texel * colour / 128 down
@@ -1297,7 +1294,7 @@ static void EmitPolygon(PVert* p, int n, bool poly, bool textured, bool raw,
     if (!n_passes) {
         return;
     }
-    int du = 0, dv = 0;
+    float du = 0, dv = 0;
     if (textured) {
         for (int i = 0; i < n && !raw; i++) {
             p[i].r = ModulateColor(p[i].r, m.from_page);
@@ -1524,14 +1521,14 @@ static int PushRect(u_long* words, int max_len, int code) {
         o.v += m.page_y;
     }
     // what UvShift gives for one texel a pixel
-    const int du = textured ? 1 - (SUBPX / 2 - POLY_BIAS_X) : 0;
-    const int dv = textured ? 1 - (SUBPX / 2 - POLY_BIAS_Y) : 0;
+    const float du = UV_EPS - (float)(SUBPX / 2 - POLY_BIAS_X) / SUBPX;
+    const float dv = UV_EPS - (float)(SUBPX / 2 - POLY_BIAS_Y) / SUBPX;
     const Vtx a = MakeVtxUv(&o, true, TC_ALPHA_OPAQUE, du, dv);
     Vtx b = a, c = a, d;
     b.x = (s16)MIN(a.x + w * SUBPX, 32767);
-    b.u = (s16)(a.u + w * SUBUV);
+    b.u = a.u + (float)w;
     c.y = (s16)MIN(a.y + h * SUBPX, 32767);
-    c.v = (s16)(a.v + h * SUBUV);
+    c.v = a.v + (float)h;
     d = b;
     d.y = c.y;
     d.v = c.v;
