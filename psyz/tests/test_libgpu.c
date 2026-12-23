@@ -601,7 +601,7 @@ ZTEST(gpu, load_image_in_ordering_table) {
     static u_short texels[16 * 16 / 4];
     TEST_PRIMS(DR_LOAD, loads, 2);
     TEST_PRIMS(SPRT_16, sprts, 2);
-    DRAWENV env;
+    zimage frame;
     RECT texture = {320, 0, 4, 16}, clut = {320, 100, 16, 1};
     RECT entry = {321, 100, 2, 1}, odd = {200, 64, 3, 1};
     u_short colors[16] = {0, 0x001F};
@@ -612,9 +612,6 @@ ZTEST(gpu, load_image_in_ordering_table) {
     }
     LoadImage(&texture, (u_long*)texels);
     LoadImage(&clut, (u_long*)colors);
-    SetDefDrawEnv(&env, 0, 0, 320, 240);
-    env.isbg = 1;
-    PutDrawEnv(&env);
     SetDrawLoad(&loads[0], &entry);
     loads[0].p[0] = 0x7C0003E0;
     SetDrawLoad(&loads[1], &odd);
@@ -636,14 +633,18 @@ ZTEST(gpu, load_image_in_ordering_table) {
     addPrim(&cdb->ot[0], &loads[1]);
     DrawOTag(&cdb->ot[4]);
     DrawSync(0);
-
-    zexpect_u16_eq(0x001F, PixelAt(65, 70) & 0x7FFF);
-    zexpect_u16_eq(0x03E0, PixelAt(97, 70) & 0x7FFF);
-    zexpect_u16_eq(0x7C00, PixelAt(101, 70) & 0x7FFF);
-    zexpect_u16_eq(0x7C00, PixelAt(200, 64) & 0x7FFF);
-    zexpect_u16_eq(0x001F, PixelAt(201, 64) & 0x7FFF);
-    zexpect_u16_eq(0x03E0, PixelAt(202, 64) & 0x7FFF);
-    zexpect_u16_eq(0, PixelAt(203, 64) & 0x7FFF);
+    VSync(0);
+    PutDispEnv(&cdb->disp);
+    frame = zimage_frontbuffer();
+    zassert_s32_eq(SCREEN_WIDTH, frame.width);
+    zexpect_u16_eq(0x001F, FramePixel(&frame, 65, 70) & 0x7FFF);
+    zexpect_u16_eq(0x03E0, FramePixel(&frame, 97, 70) & 0x7FFF);
+    zexpect_u16_eq(0x7C00, FramePixel(&frame, 101, 70) & 0x7FFF);
+    zexpect_u16_eq(0x7C00, FramePixel(&frame, 200, 64) & 0x7FFF);
+    zexpect_u16_eq(0x001F, FramePixel(&frame, 201, 64) & 0x7FFF);
+    zexpect_u16_eq(0x03E0, FramePixel(&frame, 202, 64) & 0x7FFF);
+    zexpect_u16_eq(0, FramePixel(&frame, 203, 64) & 0x7FFF);
+    zimage_free(&frame);
 }
 
 // Every pair of 5-bit values in each semi-transparency mode: the background
