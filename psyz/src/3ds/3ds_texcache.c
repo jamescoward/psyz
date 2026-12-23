@@ -10,21 +10,45 @@ static const uint8_t tile_order[64] = {
     TILE_ROW(42), TILE_ROW(40), TILE_ROW(34), TILE_ROW(32),
     TILE_ROW(10), TILE_ROW(8),  TILE_ROW(2),  TILE_ROW(0)};
 
+// Two texels side by side in a row are side by side in the tile too, so both
+// go at once, in one word. These do to each half what Tc_Ps1ToRgba5551 and
+// Tc_Rgba5551ToPs1 do to a texel.
+static inline uint32_t PairFromPs1(uint32_t c) {
+    return ((c & 0x001F001Fu) << 11) | ((c & 0x03E003E0u) << 1) |
+           ((c >> 9) & 0x003E003Eu) | ((c >> 15) & 0x00010001u);
+}
+
+static inline uint32_t PairToPs1(uint32_t c) {
+    return ((c >> 11) & 0x001F001Fu) | ((c >> 1) & 0x03E003E0u) |
+           ((c & 0x003E003Eu) << 9) | ((c & 0x00010001u) << 15);
+}
+
+// Converts two texels. In a tile the pairs of a row are at 0, 4, 16 and 20 from
+// its first texel (TILE_ROW).
+#define PAIR(to, from, CONVERT)                                                \
+    memcpy(&pair, from, sizeof(pair));                                         \
+    pair = CONVERT(pair);                                                      \
+    memcpy(to, &pair, sizeof(pair))
+
 void Tc_TileFromPs1(uint16_t* tile, const uint16_t* image, int stride) {
-    const uint8_t* at = tile_order;
     for (int y = 0; y < 8; y++, image += stride) {
-        for (int x = 0; x < 8; x++) {
-            tile[*at++] = Tc_Ps1ToRgba5551(image[x]);
-        }
+        uint16_t* row = &tile[tile_order[y * 8]];
+        uint32_t pair;
+        PAIR(&row[0], &image[0], PairFromPs1);
+        PAIR(&row[4], &image[2], PairFromPs1);
+        PAIR(&row[16], &image[4], PairFromPs1);
+        PAIR(&row[20], &image[6], PairFromPs1);
     }
 }
 
 void Tc_TileToPs1(uint16_t* image, int stride, const uint16_t* tile) {
-    const uint8_t* at = tile_order;
     for (int y = 0; y < 8; y++, image += stride) {
-        for (int x = 0; x < 8; x++) {
-            image[x] = Tc_Rgba5551ToPs1(tile[*at++]);
-        }
+        const uint16_t* row = &tile[tile_order[y * 8]];
+        uint32_t pair;
+        PAIR(&image[0], &row[0], PairToPs1);
+        PAIR(&image[2], &row[4], PairToPs1);
+        PAIR(&image[4], &row[16], PairToPs1);
+        PAIR(&image[6], &row[20], PairToPs1);
     }
 }
 

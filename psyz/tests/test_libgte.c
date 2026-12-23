@@ -3019,6 +3019,56 @@ ZTEST(gte, dpq_color_moves_color_toward_far_color) {
     zexpect_u8_eq(0x2C, out.cd);
 }
 
+#ifdef __psyz
+// Everything a color command leaves behind, but for FLAG.
+static void ReadColorState(unsigned int out[9]) {
+    out[0] = Psyz_GteDataRead(9);
+    out[1] = Psyz_GteDataRead(10);
+    out[2] = Psyz_GteDataRead(11);
+    out[3] = Psyz_GteDataRead(20);
+    out[4] = Psyz_GteDataRead(21);
+    out[5] = Psyz_GteDataRead(22);
+    out[6] = Psyz_GteDataRead(25);
+    out[7] = Psyz_GteDataRead(26);
+    out[8] = Psyz_GteDataRead(27);
+}
+
+ZTEST(gte, ncct_is_nccs_for_each_vertex) {
+    unsigned int seed = 1, vectors[6], one[9], three[9], flag = 0;
+    zprintf("the same colors and flags, light in range and out of it\n");
+    for (int n = 0; n < 200; n++) {
+        // smaller numbers every other time, so that not everything saturates
+        const unsigned int mask = n & 1 ? 0x0FFF0FFF : 0xFFFFFFFF;
+        for (int i = 0; i < 6; i++) {
+            vectors[i] = (seed = seed * 1103515245 + 12345) & mask;
+        }
+        for (unsigned r = 8; r < 21; r++) {
+            seed = seed * 1103515245 + 12345;
+            Psyz_GteCtrlWrite(r, r < 13 || r > 15 ? seed & mask : seed >> 12);
+        }
+        Psyz_GteDataWrite(6, seed);
+        for (int i = 0; i < 6; i++) {
+            Psyz_GteDataWrite(i, vectors[i]);
+        }
+        Psyz_GteCommand(0x118043F); // NCCT
+        ReadColorState(one);
+        const unsigned int flag_one = Psyz_GteCtrlRead(31);
+        flag = 0;
+        for (int i = 0; i < 3; i++) {
+            Psyz_GteDataWrite(0, vectors[i * 2]);
+            Psyz_GteDataWrite(1, vectors[i * 2 + 1]);
+            Psyz_GteCommand(0x108041B); // NCCS
+            flag |= Psyz_GteCtrlRead(31);
+        }
+        ReadColorState(three);
+        for (int i = 0; i < 9; i++) {
+            zexpect_u32_eq(three[i], one[i]);
+        }
+        zexpect_u32_eq(flag, flag_one);
+    }
+}
+#endif
+
 #include "../src/psyz/gte_tables.h"
 
 static unsigned fnv1a(const void* p, size_t n) {
