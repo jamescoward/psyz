@@ -214,8 +214,12 @@ static void RasterTriangle(
                 int64_t ta = -Edge(&b, &c, x * 2 + centered, y * 2 + centered);
                 int64_t tb = -Edge(&c, &a, x * 2 + centered, y * 2 + centered);
                 int64_t tc = -Edge(&a, &b, x * 2 + centered, y * 2 + centered);
-                int u = (int)((ta * a.u + tb * b.u + tc * c.u) / denom);
-                int v = (int)((ta * a.v + tb * b.v + tc * c.v) / denom);
+                // the PS1 starts its texture coordinates half a texel in
+                int64_t whole = (int64_t)denom * 2;
+                int u = (int)(((ta * a.u + tb * b.u + tc * c.u) * 2 + denom) /
+                              whole);
+                int v = (int)(((ta * a.v + tb * b.v + tc * c.v) * 2 + denom) /
+                              whole);
                 u16 texel = SampleTexture(u, v, tpage, clut);
                 if (texel == 0) {
                     continue;

@@ -1560,6 +1560,52 @@ ZTEST(gpu, untextured_transp_poly_take_abr_from_drawenv) {
     ASSERT_FRAME("abr_untextured", 0, 1.0f);
 }
 
+// Textures stretched and shrunk by an uneven factor: the PS1 takes the texel
+// half a texel on from the coordinates at the pixel's corner.
+ZTEST(gpu, scaled_texture_texels) {
+    zskip_targets("ppsspp"); // subpixel vertex emulation broken
+    static u_short texture[32 * 32];
+    static u_short pixels[40 * 40];
+    static const int sizes[] = {24, 40, 10};
+    TEST_PRIMS(POLY_FT4, poly, 1);
+    RECT texRect = {640, 256, 32, 32};
+    DRAWENV env;
+
+    // sdl3_gpu's shaders take the texel at the corner
+    Psyz_VideoSetSoftwareRenderer(1);
+    for (int i = 0; i < 32 * 32; i++) {
+        texture[i] = (u_short)(0x4000 | i);
+    }
+    LoadImage(&texRect, (u_long*)texture);
+    SetDefDrawEnv(&env, 0, 0, 320, 240);
+    env.isbg = 1;
+    PutDrawEnv(&env);
+    for (int i = 0; i < LEN(sizes); i++) {
+        const int size = sizes[i];
+        int wrong = 0;
+        RECT rect = {64, 64, (short)size, (short)size};
+        setPolyFT4(poly);
+        setShadeTex(poly, 1);
+        setXYWH(poly, 64, 64, size, size);
+        setUV4(poly, 0, 0, 16, 0, 0, 16, 16, 16);
+        poly->tpage = getTPage(2, 0, 640, 256);
+        poly->clut = 0;
+        SetDrawMode(&cdb->drmode[0], 0, 0, poly->tpage, NULL);
+        DrawList(&cdb->drmode[0], poly, NULL);
+        StoreImage(&rect, (u_long*)pixels);
+        DrawSync(0);
+        for (int y = 0; y < size; y++) {
+            for (int x = 0; x < size; x++) {
+                const int u = (x * 32 + size) / (size * 2);
+                const int v = (y * 32 + size) / (size * 2);
+                wrong += (pixels[y * size + x] & 0x7FFF) != texture[v * 32 + u];
+            }
+        }
+        zexpect_s32_eq(0, wrong);
+    }
+    Psyz_VideoSetSoftwareRenderer(0);
+}
+
 ZTEST(gpu, uv_minification) {
     u_short tpage, clut;
     static const struct {
