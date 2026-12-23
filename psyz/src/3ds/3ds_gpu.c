@@ -391,8 +391,12 @@ static void Readback(int x, int y, int w, int h) {
     C3D_SyncTextureCopy(
         (ctru_u32*)((u16*)vram_tex.data + start), dim,
         (ctru_u32*)(readback + start), dim, bytes, GX_TRANSFER_RAW_COPY(1));
-    GSPGPU_InvalidateDataCache(readback + start, bytes);
     fs.sync_wait += svcGetSystemTick() - t0;
+    // C3D_SyncTextureCopy waits for the event that ends a copy, and the last
+    // frame's copy to the screen may have left that set. Starting a frame waits
+    // until everything queued is done.
+    BeginFrame();
+    GSPGPU_InvalidateDataCache(readback + start, bytes);
     fs.readbacks++;
     for (int by = by0; by <= by1; by++) {
         for (u64 left = gpu_ahead[by]; left; left &= left - 1) {
@@ -2008,6 +2012,7 @@ static bool UpdateRgb24(void) {
     if (RectDirty(disp_x, disp_y, (w * 3 + 1) / 2, h)) {
         Readback(0, 0, VRAM_W, VRAM_H);
     }
+    BeginFrame(); // the GPU may still draw the last frame from this texture
     u32* dst = rgb24_tex.data;
     for (int j = 0; j < h; j++) {
         int vy = (disp_y + j) & (VRAM_H - 1);
