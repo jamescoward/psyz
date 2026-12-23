@@ -777,6 +777,28 @@ ZTEST(events, rcnt2_fires_at_one_eighth_system_clock) {
     zexpect_s32_le(expected + 4, calls);
 }
 
+#if !defined(__psx__) && !defined(__PSP__)
+// Without waiting for vblanks, a vblank is still worth a field of timer.
+ZTEST(events, rcnt2_keeps_up_with_vblanks_without_vsync_wait) {
+    const int vblank_hz = GetVideoMode() == MODE_PAL ? 50 : 60;
+    const int expected = 60 * (RCNT2_HZ / AKAO_TARGET) / vblank_hz;
+    int calls;
+    long counted =
+        ev_open(RCntCNT2, EvSpINT, EvMdINTR, cb_increase_handler_calls);
+    EnableEvent(counted);
+    Psyz_VideoSetVsyncMode(PSYZ_VSYNC_LIMITLESS);
+    VSync(0);
+    rcnt2_start(AKAO_TARGET, RCntMdINTR);
+    calls = handler_calls;
+    for (int i = 0; i < 60; i++) {
+        VSync(0);
+    }
+    calls = handler_calls - calls;
+    zprintf("%d calls in 60 vblanks, expected %d\n", calls, expected);
+    zexpect_s32_ge(expected - 4, calls);
+}
+#endif
+
 ZTEST(events, rcnt2_system_clock_mode_fires_eight_times_faster) {
     int slow, fast;
     long counted =

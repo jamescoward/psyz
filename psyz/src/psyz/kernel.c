@@ -2,6 +2,7 @@
 // controller behind libetc's callbacks.
 #include <psyz.h>
 #include <psyz/log.h>
+#include <psyz/video.h>
 #include <kernel.h>
 #include <libapi.h>
 #include <libetc.h>
@@ -39,6 +40,9 @@ static inline void AtomicAdd(AtomicWord* p, long v) {
 }
 #endif
 
+#define FIELD_NTSC_US 16683
+#define FIELD_PAL_US 20000
+
 #define EVENT_COUNT 16 // retail kernel default, see SetConf
 #define EVENT_SLOT_MASK 0xFFFF
 
@@ -64,6 +68,12 @@ enum {
     IRQ_COUNT,
 };
 #define IRQ_ALL ((1u << IRQ_COUNT) - 1)
+
+static AtomicWord ahead_us; // how far the timers are ahead of the host's clock
+static uint32_t last_vblank_us;
+static uint32_t KernelNowUs(void) {
+    return Psyz_OsNowUs() + (uint32_t)AtomicLoad(&ahead_us);
+}
 
 typedef struct {
     AtomicWord status; // EvStUNUSED, EvStWAIT, EvStACTIVE or EvStALREADY
@@ -225,7 +235,7 @@ static int RunPosted(void) {
         return 0;
     }
     Psyz_OsLock(post_lock);
-    const uint32_t now = Psyz_OsNowUs();
+    const uint32_t now = KernelNowUs();
     for (int i = 0; i < posted_len; i++) {
         if (IsDue(posted[i].due_us, now)) {
             fn = posted[i].fn;
@@ -355,7 +365,7 @@ void Psyz_KernelPostIn(void (*fn)(void), uint32_t delay_us) {
     Psyz_OsLock(post_lock);
     if (posted_len < LEN(posted)) {
         posted[posted_len].fn = fn;
-        posted[posted_len].due_us = Psyz_OsNowUs() + delay_us;
+        posted[posted_len].due_us = KernelNowUs() + delay_us;
         posted_len++;
     } else {
         WARNF("dropped a posted interrupt");
@@ -365,7 +375,21 @@ void Psyz_KernelPostIn(void (*fn)(void), uint32_t delay_us) {
     Psyz_OsBellRing(bell_irq);
 }
 
+// With PSYZ_VSYNC_LIMITLESS the game runs faster than real time. The timers
+// skip ahead to a whole field at each vblank, so a game that waits for its
+// timer's work by counting vblanks gets as much of it as on the console.
+static void KeepTimersWithVBlank(void) {
+    uint32_t now = Psyz_OsNowUs();
+    uint32_t elapsed = now - last_vblank_us;
+    uint32_t field = GetVideoMode() == MODE_PAL ? FIELD_PAL_US : FIELD_NTSC_US;
+    last_vblank_us = now;
+    if (Psyz_VideoGetVsyncMode() == PSYZ_VSYNC_LIMITLESS && elapsed < field) {
+        AtomicAdd(&ahead_us, (long)(field - elapsed));
+    }
+}
+
 void Psyz_KernelVBlank(void) {
+    KeepTimersWithVBlank();
     Psyz_KernelPoll();
     LatchLine(IRQ_VBLANK);
 }
@@ -548,7 +572,7 @@ static void CounterRestart(RootCounter* c, uint32_t now_us) {
 static int ServiceTimers(uint32_t* deadline_us) {
     int triggered = 0;
     KernelLock();
-    uint32_t now = Psyz_OsNowUs();
+    uint32_t now = KernelNowUs();
     in_interrupt = 1;
     for (int i = 0; i < LEN(counters); i++) {
         RootCounter* c = &counters[i];
@@ -588,7 +612,7 @@ static void IrqThread(void) {
             Psyz_OsBellWait(bell_irq, PSYZ_OS_FOREVER);
             continue;
         }
-        int32_t left = (int32_t)(deadline - Psyz_OsNowUs());
+        int32_t left = (int32_t)(deadline - KernelNowUs());
         if (left > 0) {
             Psyz_OsBellWait(bell_irq, (uint32_t)left);
         }
@@ -606,7 +630,7 @@ static void StartIrqThread(void) {
 void Psyz_KernelPoll(void) {
     uint32_t deadline;
     if (!irq_thread_state || OwnsKernel() ||
-        !IsDue((uint32_t)AtomicLoad(&poll_deadline_us), Psyz_OsNowUs())) {
+        !IsDue((uint32_t)AtomicLoad(&poll_deadline_us), KernelNowUs())) {
         return;
     }
     ServiceTimers(&deadline);
@@ -634,7 +658,7 @@ long SetRCnt(long spec, unsigned short target, long mode) {
     }
     c->ticks_per_us_q15 = clock / 15625 * 512 + clock % 15625 * 512 / 15625;
     c->irq = (mode & RCntMdINTR) != 0;
-    CounterRestart(c, Psyz_OsNowUs());
+    CounterRestart(c, KernelNowUs());
     AtomicStore(&poll_deadline_us, (long)c->last_us);
     KernelUnlock();
     Psyz_OsBellRing(bell_irq);
@@ -650,7 +674,7 @@ long GetRCnt(long spec) {
     RootCounter* c = &counters[i];
     long value = 0;
     if (c->period_us) {
-        uint32_t phase = (Psyz_OsNowUs() - c->last_us) % c->period_us;
+        uint32_t phase = (KernelNowUs() - c->last_us) % c->period_us;
         uint32_t ticks = phase * c->ticks_per_us_q15 >> 15;
         value = (long)(ticks < c->target ? ticks : c->target - 1);
     }
@@ -664,7 +688,7 @@ long ResetRCnt(long spec) {
         return 0;
     }
     KernelLock();
-    CounterRestart(&counters[i], Psyz_OsNowUs());
+    CounterRestart(&counters[i], KernelNowUs());
     AtomicStore(&poll_deadline_us, (long)counters[i].last_us);
     KernelUnlock();
     Psyz_OsBellRing(bell_irq);
