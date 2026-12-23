@@ -333,42 +333,55 @@ static void UntileBlock(int bx, int by, unsigned kept_rows) {
     }
 }
 
-// Brings the whole shadow up to date with the GPU.
-static void Readback(void) {
-    u64 any = 0;
-    for (int by = 0; by < TC_VBLOCKS_Y; by++) {
-        any |= gpu_ahead[by];
-    }
-    if (!any) {
-        return;
-    }
-    EndFrame();
-    u64 t0 = svcGetSystemTick();
-    // waits for the queued frame, then a raw copy of the render target
-    // (RAW_COPY selects texture-copy mode; GX_TextureCopy does not set it)
-    const u32 bytes = VRAM_W * VRAM_H * sizeof(u16);
-    const u32 dim = GX_BUFFER_DIM((VRAM_W * 8 * sizeof(u16)) >> 4, 0);
-    C3D_SyncTextureCopy((ctru_u32*)vram_tex.data, dim, (ctru_u32*)readback, dim,
-                        bytes, GX_TRANSFER_RAW_COPY(1));
-    GSPGPU_InvalidateDataCache(readback, bytes);
-    fs.sync_wait += svcGetSystemTick() - t0;
-    fs.readbacks++;
-    for (int by = 0; by < TC_VBLOCKS_Y; by++) {
-        while (gpu_ahead[by]) {
-            const int bx = __builtin_ctzll(gpu_ahead[by]);
-            UntileBlock(bx, by, cpu_rows[by][bx]);
-            cpu_rows[by][bx] = 0;
-            gpu_ahead[by] &= gpu_ahead[by] - 1;
-        }
-    }
-}
-
 static bool ClipToVram(int* x0, int* y0, int* x1, int* y1) {
     *x0 = MAX(*x0, 0);
     *y0 = MAX(*y0, 0);
     *x1 = MIN(*x1, VRAM_W - 1);
     *y1 = MIN(*y1, VRAM_H - 1);
     return *x0 <= *x1 && *y0 <= *y1;
+}
+
+// Brings the shadow up to date with the GPU in the blocks of the rectangle.
+static void Readback(int x, int y, int w, int h) {
+    int x1 = x + w - 1, y1 = y + h - 1;
+    if (!ClipToVram(&x, &y, &x1, &y1)) {
+        return;
+    }
+    const u64 columns = BlockColumns(x, x1);
+    int by0 = y / TC_VBLOCK, by1 = y1 / TC_VBLOCK;
+    while (by0 <= by1 && !(gpu_ahead[by0] & columns)) {
+        by0++;
+    }
+    while (by1 >= by0 && !(gpu_ahead[by1] & columns)) {
+        by1--;
+    }
+    if (by0 > by1) {
+        return;
+    }
+    EndFrame();
+    u64 t0 = svcGetSystemTick();
+    // waits for the queued frame, then a raw copy of these rows of the render
+    // target (RAW_COPY selects texture-copy mode; GX_TextureCopy does not set
+    // it). A row of tiles is contiguous, and the image's last one comes first.
+    const u32 start =
+        Tc_TileAt(0, (u32)(by1 + 1) * TC_VBLOCK - 8, VRAM_W, VRAM_H);
+    const u32 bytes =
+        (u32)(by1 - by0 + 1) * TC_VBLOCK * VRAM_W * (u32)sizeof(u16);
+    const u32 dim = GX_BUFFER_DIM((VRAM_W * 8 * sizeof(u16)) >> 4, 0);
+    C3D_SyncTextureCopy(
+        (ctru_u32*)((u16*)vram_tex.data + start), dim,
+        (ctru_u32*)(readback + start), dim, bytes, GX_TRANSFER_RAW_COPY(1));
+    GSPGPU_InvalidateDataCache(readback + start, bytes);
+    fs.sync_wait += svcGetSystemTick() - t0;
+    fs.readbacks++;
+    for (int by = by0; by <= by1; by++) {
+        for (u64 left = gpu_ahead[by] & columns; left; left &= left - 1) {
+            const int bx = __builtin_ctzll(left);
+            UntileBlock(bx, by, cpu_rows[by][bx]);
+            cpu_rows[by][bx] = 0;
+        }
+        gpu_ahead[by] &= ~columns;
+    }
 }
 
 // Whether the shadow is behind the GPU anywhere in the rectangle.
@@ -813,15 +826,14 @@ static u64 BlockMask(int u0, int v0, int u1, int v1) {
     return mask;
 }
 
-static bool BlocksDirty(const TcKey* key, u64 blocks) {
+// Brings the shadow up to date where the page's texels in these blocks and its
+// CLUT come from. The GPU may have drawn into them.
+static void ReadbackSources(const TcKey* key, u64 blocks) {
     TcRect r[4];
     int n = Tc_KeySources(key, blocks, r);
     for (int i = 0; i < n; i++) {
-        if (RectDirty(r[i].x, r[i].y, r[i].w, r[i].h)) {
-            return true;
-        }
+        Readback(r[i].x, r[i].y, r[i].w, r[i].h);
     }
-    return false;
 }
 
 // The slot holding the page with texels [u0, u1] x [v0, v1] up to date, or
@@ -838,11 +850,8 @@ static int PrepareTexture(
         return slot;
     }
     tc.stats.misses++;
-    if (BlocksDirty(key, stale)) {
-        // the texels or the CLUT were drawn into: read the GPU's pixels
-        Readback();
-        BeginFrame();
-    }
+    ReadbackSources(key, stale);
+    BeginFrame();
     u64 t0 = svcGetSystemTick();
     u64 written;
     const int found = slot;
@@ -1714,9 +1723,7 @@ void Draw_StoreImage(RECT* rect, u_long* p) {
     if (rect->w <= 0 || rect->h <= 0) {
         return;
     }
-    if (RectDirty(rect->x, rect->y, rect->w, rect->h)) {
-        Readback();
-    }
+    Readback(rect->x, rect->y, rect->w, rect->h);
     u16* dst = (u16*)p;
     for (int j = 0; j < rect->h; j++) {
         for (int i = 0; i < rect->w; i++) {
@@ -1739,8 +1746,8 @@ void Draw_MoveImage(RECT* rect, unsigned int x, unsigned int y) {
     int dst_y = CLAMP((int)y, 0, VRAM_H - 1);
     int w = CLAMP(rect->w, 0, MIN(VRAM_W - src_x, VRAM_W - dst_x));
     int h = CLAMP(rect->h, 0, MIN(VRAM_H - src_y, VRAM_H - dst_y));
-    if (!w || !h) {
-        return;
+    if (!w || !h || (src_x == dst_x && src_y == dst_y && !mask_set)) {
+        return; // some games move an area onto itself
     }
     if (RectDirty(src_x, src_y, w, h)) {
         const bool apart = src_x + w <= dst_x || dst_x + w <= src_x ||
@@ -1752,7 +1759,7 @@ void Draw_MoveImage(RECT* rect, unsigned int x, unsigned int y) {
             NoteGpuBlocks(dst_x, dst_y, dst_x + w - 1, dst_y + h - 1);
             return;
         }
-        Readback();
+        Readback(src_x, src_y, w, h);
     }
     for (int row = 0; row < h; row++) {
         memmove(&shadow[(dst_y + row) * VRAM_W + dst_x],
@@ -1892,7 +1899,7 @@ static bool UpdateRgb24(void) {
     }
     int w = MIN(game_w, VRAM_W), h = ShownLines();
     if (RectDirty(disp_x, disp_y, (w * 3 + 1) / 2, h)) {
-        Readback();
+        Readback(0, 0, VRAM_W, VRAM_H);
     }
     u32* dst = rgb24_tex.data;
     for (int j = 0; j < h; j++) {
@@ -2187,7 +2194,7 @@ unsigned char* Psyz_VideoAllocCapturedFrame(int* w, int* h) {
     if (!is_init && !InitPlatform()) {
         return NULL;
     }
-    Readback();
+    Readback(0, 0, VRAM_W, VRAM_H);
     *w = game_w;
     *h = ShownLines();
     if (!display_rgb24) {
@@ -2211,7 +2218,7 @@ unsigned char* Psyz_VideoAllocVramDump(int* w, int* h) {
     if (!is_init && !InitPlatform()) {
         return NULL;
     }
-    Readback();
+    Readback(0, 0, VRAM_W, VRAM_H);
     *w = VRAM_W;
     *h = VRAM_H;
     return AllocRgb888(0, 0, VRAM_W, VRAM_H);
