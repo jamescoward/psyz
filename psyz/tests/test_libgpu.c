@@ -649,13 +649,13 @@ ZTEST(gpu, load_image_in_ordering_table) {
     PutDispEnv(&cdb->disp);
     frame = zimage_frontbuffer();
     zassert_s32_eq(SCREEN_WIDTH, frame.width);
-    zexpect_u16_eq(0x001F, FramePixel(&frame, 65, 70) & 0x7FFF);
-    zexpect_u16_eq(0x03E0, FramePixel(&frame, 97, 70) & 0x7FFF);
-    zexpect_u16_eq(0x7C00, FramePixel(&frame, 101, 70) & 0x7FFF);
-    zexpect_u16_eq(0x7C00, FramePixel(&frame, 200, 64) & 0x7FFF);
-    zexpect_u16_eq(0x001F, FramePixel(&frame, 201, 64) & 0x7FFF);
-    zexpect_u16_eq(0x03E0, FramePixel(&frame, 202, 64) & 0x7FFF);
-    zexpect_u16_eq(0, FramePixel(&frame, 203, 64) & 0x7FFF);
+    zexpect_s32_eq(1, IsColor(0x001F, FramePixel(&frame, 65, 70)));
+    zexpect_s32_eq(1, IsColor(0x03E0, FramePixel(&frame, 97, 70)));
+    zexpect_s32_eq(1, IsColor(0x7C00, FramePixel(&frame, 101, 70)));
+    zexpect_s32_eq(1, IsColor(0x7C00, FramePixel(&frame, 200, 64)));
+    zexpect_s32_eq(1, IsColor(0x001F, FramePixel(&frame, 201, 64)));
+    zexpect_s32_eq(1, IsColor(0x03E0, FramePixel(&frame, 202, 64)));
+    zexpect_s32_eq(1, IsColor(0, FramePixel(&frame, 203, 64)));
     zimage_free(&frame);
 }
 
