@@ -1677,11 +1677,15 @@ int Psyz_VideoVSync(int mode) {
     Psyz_3dsPollSystem();
     u64 t0 = svcGetSystemTick();
     if (vsync_mode != PSYZ_VSYNC_LIMITLESS) {
-        // Present queued the frame; citro3d shows it at a vertical blank
-        u32 target = C3D_FrameCounter(0) + (u32)MAX(mode, 1);
+        // Present queued the frame; citro3d shows it at a vertical blank.
+        // VSync(n) returns at the nth one since the last VSync, or at the next
+        // one when the game took longer than that.
+        static u32 last_vblank;
+        u32 target = last_vblank + (u32)MAX(mode, 1);
         do {
             gspWaitForVBlank();
-        } while ((s32)(C3D_FrameCounter(0) - target) < 0 && mode > 1);
+        } while ((s32)(C3D_FrameCounter(0) - target) < 0);
+        last_vblank = C3D_FrameCounter(0);
     }
     u64 end = svcGetSystemTick();
     fs.vblank_wait += end - t0;
