@@ -350,9 +350,10 @@ static int data_sector_pushed = 0;
 // Changes whenever a read starts or stops, so a sector delivery can tell
 // whether its callback started another read.
 static int data_read_gen = 0;
-// The drive reads 75 or 150 sectors a second by its own clock, and the PS1 shows
-// 59.826 pictures a second (263 lines each). At 60 the stream would fall behind
-// the sound that comes with it, by a sector every 2 seconds at double speed.
+// The drive reads 75 or 150 sectors a second by its own clock, and the PS1
+// shows 59.826 pictures a second (263 lines each). At 60 the stream would fall
+// behind the sound that comes with it, by a sector every 2 seconds at double
+// speed.
 #define VBLANKS_PER_1000_SECONDS 59826
 // Sectors owed to CD_cbready, in 1/VBLANKS_PER_1000_SECONDS of a sector.
 static int data_push_owed = 0;
