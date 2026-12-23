@@ -1564,10 +1564,9 @@ ZTEST(gpu, untextured_transp_poly_take_abr_from_drawenv) {
 // left and the top.
 ZTEST(gpu, sprite_wraps_in_its_page) {
     static u_short corner[8 * 8];
-    static u_short pixels[16 * 16];
     static const u_short colors[4] = {0x001F, 0x03E0, 0x7C00, 0x7FFF};
     TEST_PRIMS(SPRT, sprt, 1);
-    RECT shown = {64, 64, 16, 16};
+    zimage frame;
     int i, wrong = 0;
 
     // sdl3_gpu's shaders stop at the page's edges
@@ -1590,12 +1589,16 @@ ZTEST(gpu, sprite_wraps_in_its_page) {
     setUV0(sprt, 248, 248);
     SetDrawMode(&cdb->drmode[0], 0, 0, getTPage(2, 0, 640, 256), NULL);
     DrawList(&cdb->drmode[0], sprt, NULL);
-    StoreImage(&shown, (u_long*)pixels);
-    DrawSync(0);
-    for (i = 0; i < LEN(pixels); i++) {
+    VSync(0);
+    PutDispEnv(&cdb->disp);
+    frame = zimage_frontbuffer();
+    zassert_s32_eq(SCREEN_WIDTH, frame.width);
+    for (i = 0; i < 16 * 16; i++) {
         const int part = (i % 16 >= 8 ? 1 : 0) + (i / 16 >= 8 ? 2 : 0);
-        wrong += (pixels[i] & 0x7FFF) != colors[part];
+        wrong += !IsColor(
+            colors[part], FramePixel(&frame, 64 + i % 16, 64 + i / 16));
     }
+    zimage_free(&frame);
     zexpect_s32_eq(0, wrong);
     if (!ztest_is_target("ps1;3ds;psp")) {
         Psyz_VideoSetSoftwareRenderer(0);
