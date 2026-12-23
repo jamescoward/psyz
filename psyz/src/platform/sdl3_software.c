@@ -202,20 +202,24 @@ static void RasterTriangle(
             wb = -wb;
             wc = -wc;
             int denom = (int)(area * 2);
-            int r =
-                gouraud ? (int)((wa * a.r + wb * b.r + wc * c.r) / denom) : a.r;
-            int g =
-                gouraud ? (int)((wa * a.g + wb * b.g + wc * c.g) / denom) : a.g;
-            int blue =
-                gouraud ? (int)((wa * a.b + wb * b.b + wc * c.b) / denom) : a.b;
+            // the PS1 starts its colours half a level in
+            int64_t whole = (int64_t)denom * 2;
+            int r = a.r, g = a.g, blue = a.b;
+            if (gouraud) {
+                r = (int)(((wa * a.r + wb * b.r + wc * c.r) * 2 + denom) /
+                          whole);
+                g = (int)(((wa * a.g + wb * b.g + wc * c.g) * 2 + denom) /
+                          whole);
+                blue = (int)(((wa * a.b + wb * b.b + wc * c.b) * 2 + denom) /
+                             whole);
+            }
             u16 color;
             bool blend = semi;
             if (textured) {
                 int64_t ta = -Edge(&b, &c, x * 2 + centered, y * 2 + centered);
                 int64_t tb = -Edge(&c, &a, x * 2 + centered, y * 2 + centered);
                 int64_t tc = -Edge(&a, &b, x * 2 + centered, y * 2 + centered);
-                // the PS1 starts its texture coordinates half a texel in
-                int64_t whole = (int64_t)denom * 2;
+                // and its texture coordinates half a texel
                 int u = (int)(((ta * a.u + tb * b.u + tc * c.u) * 2 + denom) /
                               whole);
                 int v = (int)(((ta * a.v + tb * b.v + tc * c.v) * 2 + denom) /
