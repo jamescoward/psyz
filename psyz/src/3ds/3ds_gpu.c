@@ -87,6 +87,7 @@ enum {
     TEX_VRAM = -3,  // the VRAM render target (presenting)
     TEX_RGB24 = -4, // the 24-bit display texture (presenting)
     TEX_PAGE = -5,  // drawn 15-bit pages, see page_tex
+    TEX_COPY = -6,  // page_tex, for moving its pixels as they are
 };
 enum {
     BLEND_NONE = 0,
@@ -458,6 +459,7 @@ static C3D_Tex* TexOf(int tex) {
     case TEX_RGB24:
         return &rgb24_tex;
     case TEX_PAGE:
+    case TEX_COPY:
         return &page_tex;
     default:
         return &slot_tex[tex];
@@ -1016,8 +1018,27 @@ static void AllocStage(int n, int* x, int* y) {
     stage_x += n;
 }
 
-// A copy of [x0, x1) x [y0, y1) from the staging texture, whose texel for
-// VRAM pixel (x, y) is (x + du, y + dv), to the render target.
+// Gets ready for EmitCopy from tex to the render target: a copy, not a draw, so
+// no draw area and no mask (as sdl3_software.c).
+static void BeginCopy(int tex) {
+    const int sx0 = area_x0, sy0 = area_y0, sx1 = area_x1, sy1 = area_y1;
+    area_x0 = area_y0 = 0;
+    area_x1 = VRAM_W - 1;
+    area_y1 = VRAM_H - 1;
+    ApplyScissor();
+    area_x0 = sx0;
+    area_y0 = sy0;
+    area_x1 = sx1;
+    area_y1 = sy1;
+    DrawState s = {0};
+    s.tex = (s8)tex;
+    s.raw = true;
+    s.pass = PASS_ALL;
+    ApplyState(&s);
+}
+
+// A copy of [x0, x1) x [y0, y1) from the texture given to BeginCopy, whose
+// texel for VRAM pixel (x, y) is (x + du, y + dv), to the render target.
 static void EmitCopy(int x0, int y0, int x1, int y1, int du, int dv) {
     PVert q[4];
     for (int i = 0; i < 4; i++) {
@@ -1056,21 +1077,7 @@ static void UploadBlocks(int bx, int by, int n, int x0, int x1, unsigned rows) {
             Tc_TileFromPs1(dst, src + i, VRAM_W);
         }
     }
-    // a copy, not a draw: no draw area, no mask (as sdl3_software.c)
-    const int sx0 = area_x0, sy0 = area_y0, sx1 = area_x1, sy1 = area_y1;
-    area_x0 = area_y0 = 0;
-    area_x1 = VRAM_W - 1;
-    area_y1 = VRAM_H - 1;
-    ApplyScissor();
-    area_x0 = sx0;
-    area_y0 = sy0;
-    area_x1 = sx1;
-    area_y1 = sy1;
-    DrawState s = {0};
-    s.tex = TEX_STAGE;
-    s.raw = true;
-    s.pass = PASS_ALL;
-    ApplyState(&s);
+    BeginCopy(TEX_STAGE);
     while (rows) {
         const int first = __builtin_ctz(rows);
         const int end = first + __builtin_ctz(~(rows >> first));
@@ -1630,6 +1637,20 @@ static bool ClipRect(const RECT* r, int* x, int* y, int* w, int* h) {
     return *w > 0 && *h > 0;
 }
 
+static void FillRow(u16* p, u16 color, int w) {
+    const u32 two = color * 0x00010001u;
+    int i = 0;
+    for (; i + 8 <= w; i += 8) {
+        memcpy(&p[i], &two, sizeof(two));
+        memcpy(&p[i + 2], &two, sizeof(two));
+        memcpy(&p[i + 4], &two, sizeof(two));
+        memcpy(&p[i + 6], &two, sizeof(two));
+    }
+    for (; i < w; i++) {
+        p[i] = color;
+    }
+}
+
 void Draw_ClearImage(RECT* rect, u_char r, u_char g, u_char b) {
     int x, y, w, h;
     if (!is_init && !InitPlatform()) {
@@ -1644,8 +1665,12 @@ void Draw_ClearImage(RECT* rect, u_char r, u_char g, u_char b) {
                       (mask_set ? 0x8000 : 0));
     for (int j = y; j < y + h; j++) {
         u16* p = &shadow[j * VRAM_W + x];
+        if (!mask_check) {
+            FillRow(p, color, w);
+            continue;
+        }
         for (int i = 0; i < w; i++) {
-            if (!mask_check || !(p[i] & 0x8000)) {
+            if (!(p[i] & 0x8000)) {
                 p[i] = color;
             }
         }
@@ -1752,10 +1777,21 @@ void Draw_MoveImage(RECT* rect, unsigned int x, unsigned int y) {
     if (RectDirty(src_x, src_y, w, h)) {
         const bool apart = src_x + w <= dst_x || dst_x + w <= src_x ||
                            src_y + h <= dst_y || dst_y + h <= src_y;
-        if (apart && !((src_x | src_y | dst_x | dst_y | w | h) & 7)) {
+        if (apart) {
             UploadStale(src_x, src_y, src_x + w - 1, src_y + h - 1);
             UploadStale(dst_x, dst_y, dst_x + w - 1, dst_y + h - 1);
-            GpuCopy(&vram_tex, src_x, src_y, dst_x, dst_y, w, h);
+            if (!((src_x | src_y | dst_x | dst_y | w | h) & 7)) {
+                GpuCopy(&vram_tex, src_x, src_y, dst_x, dst_y, w, h);
+            } else {
+                // by way of page_tex: the tiles around it, then its pixels
+                const int x0 = src_x & ~7, y0 = src_y & ~7;
+                const int x1 = (src_x + w + 7) & ~7, y1 = (src_y + h + 7) & ~7;
+                Reserve(6);
+                GpuCopy(&page_tex, x0, y0, x0, y0, x1 - x0, y1 - y0);
+                BeginCopy(TEX_COPY);
+                EmitCopy(dst_x, dst_y, dst_x + w, dst_y + h, src_x - dst_x,
+                         src_y - dst_y);
+            }
             NoteGpuBlocks(dst_x, dst_y, dst_x + w - 1, dst_y + h - 1);
             return;
         }
