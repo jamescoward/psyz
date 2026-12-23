@@ -179,9 +179,9 @@ static unsigned DecodeBlock(
     uint32_t seen = 0, edge = 0;
     for (int ty = 0; ty < TC_BLOCK; ty += 8) {
         for (int tx = 0; tx < TC_BLOCK; tx += 8) {
-            uint32_t* tile = &dst[Tc_TileAt(
-                (uint32_t)(bx * TC_BLOCK + tx), (uint32_t)(by * TC_BLOCK + ty),
-                TC_PAGE_SIZE, TC_PAGE_SIZE)];
+            uint32_t* tile =
+                &dst[Tc_PageTileAt((uint32_t)(bx * TC_BLOCK + tx),
+                                   (uint32_t)(by * TC_BLOCK + ty))];
             const uint16_t* src =
                 block + ty * TC_VRAM_W + tx * block_w[k->depth] / TC_BLOCK;
             if (k->twin) {
@@ -457,6 +457,10 @@ static bool SameKey(const TcKey* a, const TcKey* b) {
            a->twin == b->twin;
 }
 
+static bool Holds(const TcEntry* e, const TcKey* key, bool kept) {
+    return e->valid && e->kept == kept && SameKey(&e->key, key);
+}
+
 static unsigned MemoIndex(const TcKey* k) {
     const unsigned h = k->page * 31u + k->depth * 7u + k->clut * 131u + k->twin;
     return (h ^ (h >> 7)) % TC_SLOTS;
@@ -464,11 +468,11 @@ static unsigned MemoIndex(const TcKey* k) {
 
 int Tc_Find(TcCache* c, const TcKey* key) {
     uint8_t* memo = &c->memo[MemoIndex(key)];
-    if (c->slots[*memo].valid && SameKey(&c->slots[*memo].key, key)) {
+    if (Holds(&c->slots[*memo], key, false)) {
         return *memo;
     }
     for (int i = 0; i < c->n_slots; i++) {
-        if (c->slots[i].valid && SameKey(&c->slots[i].key, key)) {
+        if (Holds(&c->slots[i], key, false)) {
             *memo = (uint8_t)i;
             return i;
         }
@@ -525,6 +529,43 @@ static int TakeSlot(TcCache* c, const TcKey* key) {
     return pick;
 }
 
+// The CLUT of the key in the slot has changed, and its hash is now this. Gives
+// the key another slot, with the texels it had with that CLUT if they are kept.
+// The slot keeps the CLUT before. Returns the slot itself when there is none to
+// take.
+static int ChangeClut(TcCache* c, int slot, const TcKey* key, uint32_t hash) {
+    int oldest = TC_NO_SLOT, kept = 0, to = TC_NO_SLOT;
+    for (int i = 0; i < c->n_slots && to == TC_NO_SLOT; i++) {
+        const TcEntry* e = &c->slots[i];
+        if (Holds(e, key, true)) {
+            if (e->clut_hash == hash) {
+                to = i;
+            } else if (e->last_frame != c->frame &&
+                       (oldest == TC_NO_SLOT ||
+                        e->last_used < c->slots[oldest].last_used)) {
+                oldest = i;
+            }
+            kept++;
+        }
+    }
+    if (to == TC_NO_SLOT) {
+        if (kept >= TC_KEPT_CLUTS && oldest != TC_NO_SLOT) {
+            to = oldest;
+            memset(&c->slots[to], 0, sizeof(c->slots[to]));
+            c->slots[to].key = *key;
+            c->slots[to].valid = true;
+        } else if ((to = TakeSlot(c, key)) == TC_NO_SLOT || to == slot) {
+            return slot;
+        }
+    }
+    c->slots[slot].kept = true;
+    c->slots[to].kept = false;
+    c->slots[to].current = 0;
+    c->slots[to].clut_hash = hash;
+    c->memo[MemoIndex(key)] = (uint8_t)to;
+    return to;
+}
+
 int Tc_Refresh(TcCache* c, int slot, const TcKey* key, const uint16_t* vram,
                uint64_t need, uint64_t stale, uint64_t* written) {
     uint32_t clut[256];
@@ -540,8 +581,27 @@ int Tc_Refresh(TcCache* c, int slot, const TcKey* key, const uint16_t* vram,
     if (key->depth < 2 && !key->twin &&
         (!e->clut_version || ClutWraps(key) ||
          ClutVersion(c, key) > e->clut_version)) {
-        e->clut_hash = HashClut(vram, key);
+        const uint32_t clut_hash = HashClut(vram, key);
+        if (e->decoded && e->clut_hash != clut_hash) {
+            const int before = slot;
+            slot = ChangeClut(c, slot, key, clut_hash);
+            e = &c->slots[slot];
+            stale = need;
+            if (slot == before) {
+                e->decoded = 0; // with the CLUT before
+            }
+        }
+        e->clut_hash = clut_hash;
         e->clut_version = c->version;
+        // All its blocks have this CLUT: those whose texels nothing wrote to
+        // since are right.
+        for (uint64_t left = stale & e->decoded; left; left &= left - 1) {
+            const int b = Tc_LowBit(left);
+            if (TexelVersion(c, key, b) <= e->version[b]) {
+                e->version[b] = c->version;
+                stale &= ~(left & -left);
+            }
+        }
     }
     for (uint64_t left = stale; left; left &= left - 1) {
         const int b = Tc_LowBit(left);

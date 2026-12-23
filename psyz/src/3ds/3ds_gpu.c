@@ -143,9 +143,10 @@ static C3D_Tex rgb24_tex; // 24-bit display modes, allocated on first use
 // A copy of the render target's blocks that primitives sample as 15-bit pages,
 // at the same place as in VRAM. The GPU can't sample what it draws to.
 static C3D_Tex page_tex;
-// SLOTS_PER_TEX pages on top of each other in each texture: primitives with
-// different pages often go in the same draw call then.
-#define SLOTS_PER_TEX 4
+// Rows and columns of pages in each texture: primitives with different pages
+// often go in the same draw call then. This is the largest texture there is.
+#define PAGES_ACROSS (TC_TEXTURE_SIZE / TC_PAGE_SIZE)
+#define SLOTS_PER_TEX (PAGES_ACROSS * PAGES_ACROSS)
 static C3D_Tex slot_tex[TC_SLOTS / SLOTS_PER_TEX];
 static int n_slots;
 static u16* readback; // tiled copy of vram_tex, linear memory
@@ -283,6 +284,42 @@ static void BeginFrame(void) {
     scissor_key[0] = -1;
 }
 
+// The blocks of each slot that were decoded since the GPU last had a frame.
+static u64 unflushed[TC_SLOTS];
+static bool any_unflushed;
+
+// Before the GPU starts on the frame, or on the part of it so far.
+static void FlushTextures(void) {
+    if (!any_unflushed) {
+        return;
+    }
+    any_unflushed = false;
+    const u64 t0 = svcGetSystemTick();
+    // Only a row of a texture's tiles is contiguous. Pages side by side share
+    // it: one call for the blocks of all of them, and what is between.
+    for (int slot = 0; slot < n_slots; slot += PAGES_ACROSS) {
+        for (int by = 0; by < TC_BLOCKS_PER_ROW; by++) {
+            u64 row = 0;
+            for (int i = 0; i < PAGES_ACROSS; i++) {
+                row |= (unflushed[slot + i] >> (by * TC_BLOCKS_PER_ROW) & 0xFF)
+                       << (i * TC_BLOCKS_PER_ROW);
+            }
+            if (!row) {
+                continue;
+            }
+            const int first = Tc_LowBit(row), last = Tc_HighBit(row);
+            for (int y = 0; y < TC_BLOCK; y += 8) {
+                FlushCache(
+                    &tc.pixels[slot][Tc_PageTileAt(
+                        (u32)(first * TC_BLOCK), (u32)(by * TC_BLOCK + y))],
+                    (u32)(last - first + 1) * TC_BLOCK * 8 * sizeof(u32));
+            }
+        }
+    }
+    memset(unflushed, 0, sizeof(unflushed));
+    fs.decode_ticks += svcGetSystemTick() - t0;
+}
+
 static void EndFrame(void) {
     if (!frame_open) {
         return;
@@ -302,6 +339,7 @@ static void EndFrame(void) {
         FlushCache(
             (u8*)stage_tex.data + VRAM_W * VRAM_H * sizeof(u16) - bytes, bytes);
     }
+    FlushTextures();
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
     frame_open = false;
 }
@@ -776,16 +814,19 @@ static bool InitPlatform(void) {
     // as many page slots as linear memory allows, keeping some for the game
     // (NDSP buffers and the like)
     uint32_t* pixels[TC_SLOTS];
-    const size_t page_texels = TC_PAGE_SIZE * TC_PAGE_SIZE;
+    const size_t texture_bytes =
+        TC_TEXTURE_SIZE * TC_TEXTURE_SIZE * sizeof(u32);
     while (ok && n_slots < TC_SLOTS &&
-           linearSpaceFree() >=
-               SLOTS_PER_TEX * page_texels * sizeof(u32) + LINEAR_RESERVE &&
-           C3D_TexInit(&slot_tex[n_slots / SLOTS_PER_TEX], TC_PAGE_SIZE,
-                       SLOTS_PER_TEX * TC_PAGE_SIZE, GPU_RGBA8)) {
-        // the image's last rows come first
+           linearSpaceFree() >= texture_bytes + LINEAR_RESERVE &&
+           C3D_TexInit(&slot_tex[n_slots / SLOTS_PER_TEX], TC_TEXTURE_SIZE,
+                       TC_TEXTURE_SIZE, GPU_RGBA8)) {
         uint32_t* data = slot_tex[n_slots / SLOTS_PER_TEX].data;
-        for (int i = SLOTS_PER_TEX - 1; i >= 0; i--) {
-            pixels[n_slots++] = data + (size_t)i * page_texels;
+        for (int i = 0; i < SLOTS_PER_TEX; i++) {
+            const u32 x = (u32)(i % PAGES_ACROSS * TC_PAGE_SIZE);
+            const u32 y = (u32)(i / PAGES_ACROSS * TC_PAGE_SIZE);
+            pixels[n_slots++] =
+                data + Tc_TileAt(x, y + TC_PAGE_SIZE - 8, TC_TEXTURE_SIZE,
+                                 TC_TEXTURE_SIZE);
         }
     }
     ok = ok && n_slots >= MIN_SLOTS;
@@ -899,27 +940,21 @@ static int PrepareTexture(
     BeginFrame();
     u64 t0 = svcGetSystemTick();
     u64 written;
-    const int found = slot;
-    slot = Tc_Refresh(&tc, found, key, shadow, need, stale, &written);
+    slot = Tc_Refresh(&tc, slot, key, shadow, need, stale, &written);
     if (slot == TC_NO_SLOT) {
         // every slot is sampled by this frame
         fs.forced_flushes++;
         SyncGpu();
         BeginFrame();
-        slot = Tc_Refresh(&tc, found, key, shadow, need, stale, &written);
+        slot = Tc_Find(&tc, key);
+        stale = Tc_Stale(&tc, slot, key, need);
+        slot = Tc_Refresh(&tc, slot, key, shadow, need, stale, &written);
         if (slot == TC_NO_SLOT) {
             return TC_NO_SLOT;
         }
     }
-    for (int by = 0; by < TC_BLOCKS_PER_ROW; by++) {
-        if (written >> (by * TC_BLOCKS_PER_ROW) & 0xFF) {
-            // a row of blocks is contiguous; the page's last one comes first
-            const u32 bytes = TC_PAGE_SIZE * TC_BLOCK * sizeof(u32);
-            FlushCache(
-                (u8*)tc.pixels[slot] + (TC_BLOCKS_PER_ROW - 1 - by) * bytes,
-                bytes);
-        }
-    }
+    unflushed[slot] |= written;
+    any_unflushed |= written != 0;
     fs.decode_ticks += svcGetSystemTick() - t0;
     *classes = Tc_Use(&tc, slot, need);
     return slot;
@@ -1187,6 +1222,7 @@ static void GpuCopy(C3D_Tex* to, int sx, int sy, int dx, int dy, int w, int h) {
     // still has of the render target in its cache. The copy would split them
     // too, but without flushing the CPU's cache, and EndFrame only flushes the
     // last part.
+    FlushTextures();
     C3D_FrameSplit(GX_CMDLIST_FLUSH);
     C3D_SyncTextureCopy((ctru_u32*)src, dim, (ctru_u32*)dst, dim,
                         strip * (u32)h / 8, GX_TRANSFER_RAW_COPY(1));
@@ -1198,8 +1234,8 @@ static void GpuCopy(C3D_Tex* to, int sx, int sy, int dx, int dy, int w, int h) {
 typedef struct {
     bool textured, raw, semi, dither;
     u16 tpage, clut;
-    // pixels it may touch and texels it samples, inclusive; the texels may
-    // lie outside 0 to 255, where they wrap
+    // pixels it may touch and texels it samples, inclusive; the texels are
+    // inside the page
     int x0, y0, x1, y1;
     int u0, v0, u1, v1;
     // set by BeginPrim: it samples page_tex, where its page starts at
@@ -1211,8 +1247,7 @@ typedef struct {
 // Whether the primitive samples a 15-bit page that the GPU drew into. If it
 // does, page_tex gets the pixels.
 static bool PreparePage(Prim* m) {
-    if (!(m->tpage & 0x100) || twin || mask_set || mask_check || m->u0 < 0 ||
-        m->v0 < 0 || m->u1 > 255 || m->v1 > 255) {
+    if (!(m->tpage & 0x100) || twin || mask_set || mask_check) {
         return false;
     }
     m->page_x = (m->tpage & 15) * 64;
@@ -1287,19 +1322,15 @@ static int BeginPrim(Prim* m, DrawState passes[2]) {
         s.pass = PASS_NOSTP;
         s.blend = BLEND_NONE;
     } else if (m->textured) {
-        // UVs outside 0 to 255 wrap: decode the whole width or height then
-        const bool wrap_u = m->u0 < 0 || m->u1 > 255;
-        const bool wrap_v = m->v0 < 0 || m->v1 > 255;
         unsigned classes;
         const int slot = FindTexture(
-            m->tpage, m->clut, wrap_u ? 0 : m->u0, wrap_v ? 0 : m->v0,
-            wrap_u ? 255 : m->u1, wrap_v ? 255 : m->v1, &classes);
+            m->tpage, m->clut, m->u0, m->v0, m->u1, m->v1, &classes);
         if (slot == TC_NO_SLOT || !classes) {
             return 0; // no classes: every texel is transparent
         }
         s.tex = (s8)(slot / SLOTS_PER_TEX);
-        m->page_x = 0;
-        m->page_y = slot % SLOTS_PER_TEX * TC_PAGE_SIZE;
+        m->page_x = slot % PAGES_ACROSS * TC_PAGE_SIZE;
+        m->page_y = slot % SLOTS_PER_TEX / PAGES_ACROSS * TC_PAGE_SIZE;
         if (!m->semi) {
             s.pass = PASS_OPAQUE;
         } else if (classes == TC_HAS_STP) {
@@ -1650,15 +1681,26 @@ static int PushRect(u_long* words, int max_len, int code) {
     if (!textured && DrawOnShadow(&o, w, h, semi)) {
         return at;
     }
-    // The part past the page's last row comes from its first ones, but in the
-    // texture another page follows.
-    for (; textured && o.v + h > TC_PAGE_SIZE; o.v = 0) {
-        const int part = TC_PAGE_SIZE - o.v;
-        EmitRect(o, w, part, true, raw, semi, clut);
-        o.y += part;
-        h -= part;
+    if (!textured) {
+        EmitRect(o, w, h, false, raw, semi, clut);
+        return at;
     }
-    EmitRect(o, w, h, textured, raw, semi, clut);
+    // What is past the page's last row or column comes from its first ones, but
+    // in the texture another page follows.
+    for (int y = 0, v = o.v; y < h; v = 0) {
+        const int rows = MIN(h - y, TC_PAGE_SIZE - v);
+        for (int x = 0, u = o.u; x < w; u = 0) {
+            const int columns = MIN(w - x, TC_PAGE_SIZE - u);
+            PVert part = o;
+            part.x += x;
+            part.y += y;
+            part.u = u;
+            part.v = v;
+            EmitRect(part, columns, rows, true, raw, semi, clut);
+            x += columns;
+        }
+        y += rows;
+    }
     return at;
 }
 

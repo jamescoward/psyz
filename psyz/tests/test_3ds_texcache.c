@@ -126,6 +126,25 @@ ZTEST(tex3ds, tiles_match_the_whole_surface) {
     }
 }
 
+ZTEST(tex3ds, pages_fill_the_texture) {
+    // where a page starts in the whole texture, and its tiles from there
+    for (uint32_t page = 0; page < 16; page++) {
+        const uint32_t px = page % 4 * TC_PAGE_SIZE,
+                       py = page / 4 * TC_PAGE_SIZE;
+        const uint32_t start = Tc_TileAt(
+            px, py + TC_PAGE_SIZE - 8, TC_TEXTURE_SIZE, TC_TEXTURE_SIZE);
+        int wrong = 0;
+        for (uint32_t y = 0; y < TC_PAGE_SIZE; y += 8) {
+            for (uint32_t x = 0; x < TC_PAGE_SIZE; x += 8) {
+                wrong +=
+                    start + Tc_PageTileAt(x, y) !=
+                    Tc_TileAt(px + x, py + y, TC_TEXTURE_SIZE, TC_TEXTURE_SIZE);
+            }
+        }
+        zexpect_s32_eq(0, wrong);
+    }
+}
+
 ZTEST(tex3ds, rgba5551_is_lossless) {
     for (uint32_t c = 0; c < 0x10000; c++) {
         zassert_u16_eq(c, Tc_Rgba5551ToPs1(Tc_Ps1ToRgba5551((uint16_t)c)));
@@ -163,7 +182,8 @@ ZTEST(tex3ds, make_key) {
 
 // Decodes every block of key and compares each texel with Tc_SampleVram.
 static void ExpectDecodeMatches(const uint16_t* vram, TcKey key) {
-    uint32_t* page = malloc(TC_PAGE_SIZE * TC_PAGE_SIZE * sizeof(uint32_t));
+    // a page at the bottom left of a texture that is one page high
+    uint32_t* page = malloc(TC_TEXTURE_SIZE * TC_PAGE_SIZE * sizeof(uint32_t));
     zassert_ptr_ne(NULL, page);
     unsigned classes = 0;
     for (int by = 0; by < TC_BLOCKS_PER_ROW; by++) {
@@ -180,7 +200,7 @@ static void ExpectDecodeMatches(const uint16_t* vram, TcKey key) {
                                 : (c & 0x8000) ? TC_HAS_STP
                                                : TC_HAS_OPAQUE;
             uint32_t got =
-                page[Tc_ImageIndex(u, v, TC_PAGE_SIZE, TC_PAGE_SIZE)];
+                page[Tc_ImageIndex(u, v, TC_TEXTURE_SIZE, TC_PAGE_SIZE)];
             if (got != Tc_TexelRgba8(c) && !mismatches++) {
                 zexpect_u32_eq(Tc_TexelRgba8(c), got);
             }
@@ -317,7 +337,8 @@ static TcCache cache;
 static void InitCache(void) {
     uint32_t* pixels[TC_SLOTS];
     if (!scratch_page) {
-        scratch_page = malloc(TC_PAGE_SIZE * TC_PAGE_SIZE * sizeof(uint32_t));
+        scratch_page =
+            malloc(TC_TEXTURE_SIZE * TC_PAGE_SIZE * sizeof(uint32_t));
     }
     for (int i = 0; i < TC_SLOTS; i++) {
         pixels[i] = scratch_page;
@@ -391,12 +412,18 @@ ZTEST(tex3ds, only_blocks_that_changed_are_decoded) {
     zexpect_s32_eq(slot, Sample(vram, &k, ALL_BLOCKS));
     zexpect_s32_eq(1, written);
 
-    // another colour: every block
+    // another colour: every block, in another slot
     Tc_BeginFrame(&cache, 4);
     vram[300 * TC_VRAM_W + 40] ^= 0x0100;
     Tc_NoteWrite(&cache, 40, 300, 1, 1);
-    zexpect_s32_eq(slot, Sample(vram, &k, ALL_BLOCKS));
+    zexpect_s32_ne(slot, Sample(vram, &k, ALL_BLOCKS));
     zexpect_s32_eq(64, written);
+
+    // the colour before: it is still in the first one
+    vram[300 * TC_VRAM_W + 40] ^= 0x0100;
+    Tc_NoteWrite(&cache, 40, 300, 1, 1);
+    zexpect_s32_eq(slot, Sample(vram, &k, ALL_BLOCKS));
+    zexpect_s32_eq(0, written);
     free(vram);
 }
 
@@ -420,6 +447,118 @@ ZTEST(tex3ds, wrapped_colours_may_come_late) {
     Sample(vram, &k, 1ull << 9);
     zexpect_s32_eq(1, written);
     free(vram);
+}
+
+ZTEST(tex3ds, cluts_that_come_back_are_kept) {
+    uint16_t* vram = NewVram();
+    InitCache();
+    TcKey k = Tc_MakeKey(0x0080 | 0x03, (480 << 6) | 2, 0);
+    uint16_t* clut = &vram[480 * TC_VRAM_W + 32];
+    // three CLUTs in each frame, all of them sampled
+    int slots[3];
+    for (uint32_t frame = 2; frame < 5; frame++) {
+        Tc_BeginFrame(&cache, frame);
+        for (int i = 0; i < 3; i++) {
+            clut[7] = (uint16_t)(0x1111 * (i + 1));
+            Tc_NoteWrite(&cache, 32, 480, 256, 1);
+            const int slot = Sample(vram, &k, 3);
+            zexpect_s32_eq(frame == 2 ? 2 : 0, written);
+            if (frame == 2) {
+                slots[i] = slot;
+            }
+            zexpect_s32_eq(slots[i], slot);
+        }
+    }
+    zexpect_s32_ne(slots[0], slots[1]);
+    zexpect_s32_ne(slots[1], slots[2]);
+    // a texel that changed meanwhile is seen in a page that was kept
+    clut[7] = 0x1111;
+    vram[3 * 64] ^= 1;
+    Tc_BeginFrame(&cache, 5);
+    Tc_NoteWrite(&cache, 32, 480, 256, 1);
+    Tc_NoteWrite(&cache, 3 * 64, 0, 1, 1);
+    zexpect_s32_eq(slots[0], Sample(vram, &k, 3));
+    zexpect_s32_eq(1, written);
+    // CLUTs that never come back don't fill the cache
+    TcKey other = Tc_MakeKey(0x0100 | 0x08, 0, 0);
+    const int other_slot = Sample(vram, &other, 1);
+    for (uint32_t frame = 6; frame < 6 + 2 * TC_SLOTS; frame++) {
+        Tc_BeginFrame(&cache, frame);
+        clut[8] = (uint16_t)frame;
+        Tc_NoteWrite(&cache, 32, 480, 256, 1);
+        Sample(vram, &k, 3);
+        zexpect_s32_eq(2, written);
+    }
+    zexpect_s32_eq(other_slot, Sample(vram, &other, 1));
+    zexpect_s32_eq(0, written);
+    free(vram);
+}
+
+// Every slot has texels of its own here, and what draws sample is compared with
+// a new decode, also at the end of the frame: the GPU draws only then.
+static void ExpectSampledTexelsRight(int slots) {
+    enum { PAGES = 3, CLUTS = 2, DRAWS = 24 };
+    const size_t page_bytes = TC_TEXTURE_SIZE * TC_PAGE_SIZE * sizeof(uint32_t);
+    uint16_t* vram = NewVram();
+    uint32_t* fresh = malloc(page_bytes);
+    uint32_t* pixels[TC_SLOTS] = {0};
+    for (int i = 0; i < slots; i++) {
+        pixels[i] = malloc(page_bytes);
+    }
+    Tc_Init(&cache, pixels, slots);
+    int wrong = 0, overwritten = 0;
+    for (uint32_t frame = 1; frame < 60; frame++) {
+        struct {
+            int slot, block;
+            uint32_t texels[64];
+        } drawn[DRAWS];
+        int n = 0;
+        Tc_BeginFrame(&cache, frame);
+        for (int i = 0; i < DRAWS; i++) {
+            const int clut_y = 480 + Rand16() % CLUTS;
+            const uint16_t what = Rand16() % 10;
+            if (what < 6) { // a few values, so that CLUTs come back
+                vram[clut_y * TC_VRAM_W + 5] = (uint16_t)(what + 1) * 0x421;
+                Tc_NoteWrite(&cache, 0, clut_y, 16, 1);
+            } else if (what == 6) { // texels
+                const int x = Rand16() % PAGES * 64 + Rand16() % 4 * 8;
+                const int y = Rand16() % 2 * TC_BLOCK + Rand16() % 8;
+                vram[y * TC_VRAM_W + x] ^= 0x0100;
+                Tc_NoteWrite(&cache, x, y, 1, 1);
+            }
+            TcKey k = Tc_MakeKey(
+                Rand16() % PAGES, (uint16_t)((480 + Rand16() % CLUTS) << 6), 0);
+            const int block = Rand16() % 2 * 8 + Rand16() % 4;
+            const int slot = Sample(vram, &k, 1ull << block);
+            if (slot == TC_NO_SLOT) {
+                break; // the frame samples every slot
+            }
+            // the first tile of the block
+            const uint32_t at = Tc_PageTileAt((uint32_t)(block % 8 * TC_BLOCK),
+                                              (uint32_t)(block / 8 * TC_BLOCK));
+            Tc_DecodeBlock(vram, &k, block % 8, block / 8, fresh);
+            wrong += memcmp(&pixels[slot][at], &fresh[at], 256) != 0;
+            drawn[n].slot = slot;
+            drawn[n].block = (int)at;
+            memcpy(drawn[n++].texels, &fresh[at], 256);
+        }
+        for (int i = 0; i < n; i++) {
+            overwritten += memcmp(&pixels[drawn[i].slot][drawn[i].block],
+                                  drawn[i].texels, 256) != 0;
+        }
+    }
+    zexpect_s32_eq(0, wrong);
+    zexpect_s32_eq(0, overwritten);
+    for (int i = 0; i < slots; i++) {
+        free(pixels[i]);
+    }
+    free(fresh);
+    free(vram);
+}
+
+ZTEST(tex3ds, sampled_texels_are_always_right) {
+    ExpectSampledTexelsRight(20);
+    ExpectSampledTexelsRight(12); // some frames run out of slots
 }
 
 ZTEST(tex3ds, a_texture_window_reads_the_whole_page) {
