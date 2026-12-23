@@ -1035,11 +1035,23 @@ static SDL_GPUTexture* PrepareRgb24(void) {
     return rgb24_texture;
 }
 
+// SDL's offscreen driver shows its window nowhere. The software renderer's
+// picture then needs no trip to the GPU: a capture reads it by itself.
+static bool NobodyWatches(void) {
+    const char* driver = SDL_GetCurrentVideoDriver();
+    return driver && !SDL_strcmp(driver, "offscreen") && !overlay_frame_cb &&
+           !overlay_render_cb;
+}
+
 static void PlatformBackend_Present(void) {
     if (!sdl3_window && !InitPlatform()) {
         return;
     }
     if (Sdl3Common_IsInBackground()) {
+        finish_time = SDL_GetPerformanceCounter();
+        return;
+    }
+    if (software && NobodyWatches()) {
         finish_time = SDL_GetPerformanceCounter();
         return;
     }
