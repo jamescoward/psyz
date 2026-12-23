@@ -181,9 +181,13 @@ These are recorded as asked; each is documented where it is implemented.
 6. **Rasterization rules.** The PS1 samples pixel corners, the PICA200 pixel
    centres. Polygons move 6/16 pixel right and 7/16 down, which gives the
    PS1's top-left fill rule, and each triangle's texture plane moves back by
-   the same offset so that mirrored primitives sample the PS1's texels.
+   the same offset, and on by the half texel the PS1 starts at.
    Slanted edges can still differ by a pixel: the PS1 steps them in fixed
    point (`polygon_corner_sampling` differs in 20 pixels and is skipped).
+   The point a pixel is tested at is 2/16 right of its corner and 1/16 below,
+   as the GPU places vertices in 1/16 pixel. Where a corner of one polygon
+   lies on another's edge, that point can fall between the two, and what is
+   behind shows in that pixel: some dark specks on FF8's sea at the horizon.
 7. **Colour precision.**
    * Texels widen to 8 bits as `c << 3`, as on the PS1. Writes to RGBA5551
      truncate to 5 bits (seen in Azahar; not yet verified on hardware).
