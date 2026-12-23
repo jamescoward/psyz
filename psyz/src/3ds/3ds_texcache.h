@@ -169,6 +169,17 @@ typedef struct {
 } TcRect;
 int Tc_KeySources(const TcKey* key, uint64_t blocks, TcRect out[4]);
 
+// Whether any texel of these blocks has a colour of its CLUT past x = 1023,
+// which wraps to x = 0. An 8-bit texture may use the first colours only, and a
+// framebuffer be where the others would be.
+bool Tc_UsesWrappedClut(
+    const uint16_t* vram, const TcKey* key, uint64_t blocks);
+
+// Draws a rectangle of one colour, inside VRAM, over a PS1 image of VRAM: mode
+// is the PS1 blend mode (0 to 3), or -1 for an opaque one. The mask settings
+// are off.
+void Tc_BlendRect(uint16_t* vram, const TcRect* rect, uint16_t color, int mode);
+
 // ===== VRAM write tracking =====
 
 // VRAM is tracked in blocks of 16x16 halfwords. PS1 layouts put CLUTs and

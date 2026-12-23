@@ -869,6 +869,14 @@ static void ReadbackSources(const TcKey* key, u64 blocks) {
     TcRect r[4];
     int n = Tc_KeySources(key, blocks, r);
     for (int i = 0; i < n; i++) {
+        // The CLUT comes after the texels, which are up to date by then, and
+        // is one row. What wraps around starts at x = 0.
+        const bool wrapped =
+            i > 0 && r[i].x == 0 && r[i].h == 1 && (key->clut & 0x3F) != 0;
+        if (wrapped && RectDirty(r[i].x, r[i].y, r[i].w, r[i].h) &&
+            !Tc_UsesWrappedClut(shadow, key, blocks)) {
+            continue;
+        }
         Readback(r[i].x, r[i].y, r[i].w, r[i].h);
     }
 }
@@ -1379,6 +1387,41 @@ static void EmitPolygon(PVert* p, int n, bool poly, bool textured, bool raw,
     EndPrim(passes, n_passes, n == 4 ? 6 : 3);
 }
 
+// The CPU wrote the rectangle to the shadow.
+static void NoteCpuWrite(int x, int y, int w, int h);
+
+// At most this many pixels are drawn by the CPU: 16 rows of CLUTs.
+#define MAX_CPU_PIXELS (256 * 16)
+
+// Draws a rectangle of one colour on the shadow and not on the GPU, when it
+// lies over what textures are decoded from and the shadow has all of it. Games
+// tint their CLUTs that way, and if the GPU did it, a readback would follow.
+// Returns false when it is one for the GPU.
+static bool DrawOnShadow(const PVert* o, int w, int h, bool semi) {
+    int x0 = o->x, y0 = o->y, x1 = o->x + w - 1, y1 = o->y + h - 1;
+    if (w * h > MAX_CPU_PIXELS || mask_set || mask_check ||
+        !ClipToArea(&x0, &y0, &x1, &y1)) {
+        return false;
+    }
+    const u64 columns = BlockColumns(x0, x1);
+    u64 sources = 0;
+    for (int by = y0 / TC_VBLOCK; by <= y1 / TC_VBLOCK; by++) {
+        if (gpu_ahead[by] & columns) {
+            return false;
+        }
+        sources |= tc.source[by] & columns;
+    }
+    if (!sources) {
+        return false;
+    }
+    const TcRect rect = {x0, y0, x1 - x0 + 1, y1 - y0 + 1};
+    Tc_BlendRect(
+        shadow, &rect, (u16)(o->r >> 3 | o->g >> 3 << 5 | o->b >> 3 << 10),
+        semi ? cur_tpage >> 5 & 3 : -1);
+    NoteCpuWrite(rect.x, rect.y, rect.w, rect.h);
+    return true;
+}
+
 static PVert VertexXY(u32 word, u32 color) {
     PVert v;
     v.x = Sign11((int)word) + off_x;
@@ -1440,6 +1483,12 @@ static int PushPolygon(u_long* words, int max_len, int code) {
         }
     }
     if (TooLarge(v, count)) {
+        return at;
+    }
+    if (count == 4 && !textured && !gouraud && v[0].x == v[2].x &&
+        v[1].x == v[3].x && v[0].y == v[1].y && v[2].y == v[3].y &&
+        v[0].x < v[1].x && v[0].y < v[2].y &&
+        DrawOnShadow(&v[0], v[1].x - v[0].x, v[2].y - v[0].y, semi)) {
         return at;
     }
     // dithering applies to shaded and to modulated textured polygons
@@ -1598,6 +1647,9 @@ static int PushRect(u_long* words, int max_len, int code) {
     if (w <= 0 || h <= 0) {
         return at;
     }
+    if (!textured && DrawOnShadow(&o, w, h, semi)) {
+        return at;
+    }
     // The part past the page's last row comes from its first ones, but in the
     // texture another page follows.
     for (; textured && o.v + h > TC_PAGE_SIZE; o.v = 0) {
@@ -1643,7 +1695,6 @@ static u64 CoveredBlocks(int by, int x, int y, int w, int h) {
     return BlockColumns(bx0 * TC_VBLOCK, bx1 * TC_VBLOCK);
 }
 
-// The CPU wrote the rectangle to the shadow.
 static void NoteCpuWrite(int x, int y, int w, int h) {
     const u64 columns = BlockColumns(x, x + w - 1);
     Tc_NoteWrite(&tc, x, y, w, h);

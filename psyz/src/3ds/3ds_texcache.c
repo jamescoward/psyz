@@ -250,6 +250,67 @@ int Tc_KeySources(const TcKey* k, uint64_t blocks, TcRect out[4]) {
     return n;
 }
 
+static bool ClutWraps(const TcKey* k) {
+    return (k->clut & 0x3F) * 16 + ClutSize(k) > TC_VRAM_W;
+}
+
+bool Tc_UsesWrappedClut(const uint16_t* vram, const TcKey* k, uint64_t blocks) {
+    const int inside = TC_VRAM_W - (k->clut & 0x3F) * 16;
+    if (!ClutWraps(k)) {
+        return false;
+    }
+    if (k->depth != 1 || k->twin) {
+        return true; // not worth looking
+    }
+    for (; blocks; blocks &= blocks - 1) {
+        const int b = Tc_LowBit(blocks);
+        const uint16_t* row =
+            BlockStart(vram, k, b % TC_BLOCKS_PER_ROW, b / TC_BLOCKS_PER_ROW);
+        for (int y = 0; y < TC_BLOCK; y++, row += TC_VRAM_W) {
+            for (int x = 0; x < TC_BLOCK / 2; x++) {
+                if ((row[x] & 0xFF) >= inside || row[x] >> 8 >= inside) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static int BlendChannel(int back, int front, int mode) {
+    int c = front;
+    switch (mode) {
+    case 0:
+        return (back + front) >> 1;
+    case 1:
+        c = back + front;
+        break;
+    case 2:
+        c = back - front;
+        break;
+    case 3:
+        c = back + front / 4;
+        break;
+    }
+    return c < 0 ? 0 : c > 31 ? 31 : c;
+}
+
+void Tc_BlendRect(
+    uint16_t* vram, const TcRect* rect, uint16_t color, int mode) {
+    uint16_t r[32], g[32], b[32]; // what each value in VRAM becomes
+    for (int i = 0; i < 32; i++) {
+        r[i] = (uint16_t)BlendChannel(i, color & 31, mode);
+        g[i] = (uint16_t)(BlendChannel(i, color >> 5 & 31, mode) << 5);
+        b[i] = (uint16_t)(BlendChannel(i, color >> 10 & 31, mode) << 10);
+    }
+    for (int y = rect->y; y < rect->y + rect->h; y++) {
+        uint16_t* p = &vram[y * TC_VRAM_W + rect->x];
+        for (int x = 0; x < rect->w; x++) {
+            p[x] = r[p[x] & 31] | g[p[x] >> 5 & 31] | b[p[x] >> 10 & 31];
+        }
+    }
+}
+
 void Tc_Init(TcCache* c, uint32_t* const pixels[TC_SLOTS], int n_slots) {
     memset(c, 0, sizeof(*c));
     c->n_slots = n_slots < 1 ? 1 : n_slots > TC_SLOTS ? TC_SLOTS : n_slots;
@@ -474,8 +535,11 @@ int Tc_Refresh(TcCache* c, int slot, const TcKey* key, const uint16_t* vram,
         return TC_NO_SLOT;
     }
     TcEntry* e = &c->slots[slot];
+    // The part of a CLUT that wraps may have been behind when the hash was
+    // taken for blocks that don't use it (Tc_UsesWrappedClut).
     if (key->depth < 2 && !key->twin &&
-        (!e->clut_version || ClutVersion(c, key) > e->clut_version)) {
+        (!e->clut_version || ClutWraps(key) ||
+         ClutVersion(c, key) > e->clut_version)) {
         e->clut_hash = HashClut(vram, key);
         e->clut_version = c->version;
     }

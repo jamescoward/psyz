@@ -245,6 +245,69 @@ ZTEST(tex3ds, key_sources_split_at_the_vram_edge) {
     zexpect_s32_eq(4 * 32, r[0].h);
 }
 
+ZTEST(tex3ds, wrapped_clut_counts_when_texels_use_it) {
+    uint16_t* vram = NewVram();
+    // 8-bit page 1, CLUT at (832, 193): 192 colours are left of the edge
+    TcKey k = Tc_MakeKey(0x0080 | 0x01, (193 << 6) | 52, 0);
+    for (int y = 0; y < 256; y++) {
+        for (int x = 64; x < 192; x++) {
+            vram[y * TC_VRAM_W + x] = 191 << 8 | 191;
+        }
+    }
+    zexpect_s32_eq(0, Tc_UsesWrappedClut(vram, &k, ~0ull));
+    // texel (33, 40), in block (1, 1)
+    vram[40 * TC_VRAM_W + 64 + 16] = 192 << 8;
+    zexpect_s32_eq(1, Tc_UsesWrappedClut(vram, &k, ~0ull));
+    zexpect_s32_eq(1, Tc_UsesWrappedClut(vram, &k, 1ull << 9));
+    zexpect_s32_eq(0, Tc_UsesWrappedClut(vram, &k, 1ull << 10));
+    // the whole CLUT is left of the edge
+    k = Tc_MakeKey(0x0080 | 0x01, (193 << 6) | 48, 0);
+    zexpect_s32_eq(0, Tc_UsesWrappedClut(vram, &k, ~0ull));
+    // 15-bit pages have none
+    k = Tc_MakeKey(0x0100 | 0x01, (193 << 6) | 63, 0);
+    zexpect_s32_eq(0, Tc_UsesWrappedClut(vram, &k, ~0ull));
+    free(vram);
+}
+
+// One channel as sdl3_software.c's WritePixel blends it.
+static int Blended(int back, int front, int mode) {
+    int c = mode == 0   ? (back + front) >> 1
+            : mode == 1 ? back + front
+            : mode == 2 ? back - front
+            : mode == 3 ? back + front / 4
+                        : front;
+    return c < 0 ? 0 : c > 31 ? 31 : c;
+}
+
+ZTEST(tex3ds, blend_rect_blends_as_the_ps1) {
+    uint16_t* before = NewVram();
+    uint16_t* vram = NewVram();
+    const TcRect rect = {33, 241, 150, 13};
+    for (int mode = -1; mode < 4; mode++) {
+        const uint16_t color = Rand16() & 0x7FFF;
+        int wrong = 0;
+        memcpy(vram, before, TC_VRAM_W * TC_VRAM_H * sizeof(uint16_t));
+        Tc_BlendRect(vram, &rect, color, mode);
+        for (int i = 0; i < TC_VRAM_W * TC_VRAM_H; i++) {
+            const int x = i % TC_VRAM_W, y = i / TC_VRAM_W;
+            uint16_t want = before[i];
+            if (x >= rect.x && x < rect.x + rect.w && y >= rect.y &&
+                y < rect.y + rect.h) {
+                want = 0;
+                for (int shift = 0; shift < 15; shift += 5) {
+                    want |= (uint16_t)(Blended(before[i] >> shift & 31,
+                                               color >> shift & 31, mode)
+                                       << shift);
+                }
+            }
+            wrong += vram[i] != want;
+        }
+        zexpect_s32_eq(0, wrong);
+    }
+    free(vram);
+    free(before);
+}
+
 // ===== cache =====
 
 static uint32_t* scratch_page;
@@ -334,6 +397,28 @@ ZTEST(tex3ds, only_blocks_that_changed_are_decoded) {
     Tc_NoteWrite(&cache, 40, 300, 1, 1);
     zexpect_s32_eq(slot, Sample(vram, &k, ALL_BLOCKS));
     zexpect_s32_eq(64, written);
+    free(vram);
+}
+
+ZTEST(tex3ds, wrapped_colours_may_come_late) {
+    uint16_t* vram = NewVram();
+    InitCache();
+    // the CLUT's last 64 colours are at x 0; only block 9 uses one
+    TcKey k = Tc_MakeKey(0x0080 | 0x01, (193 << 6) | 52, 0);
+    for (int y = 0; y < 256; y++) {
+        for (int x = 64; x < 192; x++) {
+            vram[y * TC_VRAM_W + x] = 0;
+        }
+    }
+    vram[40 * TC_VRAM_W + 64 + 16] = 192 << 8;
+    Sample(vram, &k, 1ull << 0 | 1ull << 9);
+    zexpect_s32_eq(2, written);
+    // the GPU draws over them: block 0 is checked before VRAM has the pixels
+    Tc_NoteWrite(&cache, 0, 193, 16, 1);
+    Sample(vram, &k, 1ull << 0);
+    vram[193 * TC_VRAM_W] ^= 0x1234;
+    Sample(vram, &k, 1ull << 9);
+    zexpect_s32_eq(1, written);
     free(vram);
 }
 
