@@ -2098,12 +2098,12 @@ static void ShowStats(void) {
     char text[512];
     int len = snprintf(
         text, sizeof(text),
-        "\x1b[1;1H%5.1f fps  cpu %5.2f ms  gpu %5.2f ms\x1b[K\n"
-        "wait: frame %5.2f sync %5.2f vbl %5.2f\x1b[K\n"
-        "calls %5.0f verts %6.0f cmdbuf %3.0f%%\x1b[K\n"
-        "tex hit %u miss %u same %u dec %.2f ms\x1b[K\n"
-        "readback %4.1f flush %4.1f /frame\x1b[K\n"
-        "spu %4.0f us/buf, %u underruns, core %d\x1b[K",
+        "\x1b[1;1H%5.1f fps  cpu %5.2f ms  gpu %5.2f ms\x1b[K"
+        "\x1b[2;1Hwait: frame %5.2f sync %5.2f vbl %5.2f\x1b[K"
+        "\x1b[3;1Hcalls %5.0f verts %6.0f cmdbuf %3.0f%%\x1b[K"
+        "\x1b[4;1Htex hit %u miss %u same %u dec %.2f ms\x1b[K"
+        "\x1b[5;1Hreadback %4.1f flush %4.1f /frame\x1b[K"
+        "\x1b[6;1Hspu %4.0f us/buf, %u underruns, core %d\x1b[K",
         fps, Ms(d.cpu_ticks) / n, (double)C3D_GetDrawingTime(),
         Ms(d.begin_wait) / n, Ms(d.sync_wait) / n, Ms(d.vblank_wait) / n,
         d.draw_calls / n, d.vertices / n, (double)C3D_GetCmdBufUsage() * 100.0,
