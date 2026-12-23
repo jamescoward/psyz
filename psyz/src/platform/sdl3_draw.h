@@ -1,6 +1,11 @@
 #ifndef SDL3_DRAW_H
 #define SDL3_DRAW_H
 
+// The including backend may keep a software renderer's state up to date too.
+#ifndef SOFTWARE_STATE
+#define SOFTWARE_STATE(call)
+#endif
+
 static unsigned draw_grid_source_width = 1;
 static unsigned draw_grid_target_width = 1;
 
@@ -13,6 +18,7 @@ int Draw_SetHorizontalGrid(
     if (source_width == 0 || target_width == 0) {
         return -1;
     }
+    SOFTWARE_STATE(horizontal_grid(source_width, target_width));
     if (draw_grid_source_width == source_width &&
         draw_grid_target_width == target_width) {
         return 0;
@@ -36,8 +42,10 @@ typedef struct {
 #define TPAGE_POLYGON 0x2000   // flag a polygon to sample at PS1 integer coords
 
 #define VRGBA(p) (*(unsigned int*)(&((p).r)))
+// The GPU ignores bit 15 of a CLUT word, and the shaders do not mask it.
 #define SET_TC(p, tpage, clut)                                                 \
-    (p)->t = (u16)(tpage), (p)->c = (u16)(clut), (p)->twin = cur_twin;
+    (p)->t = (u16)(tpage), (p)->c = (u16)((clut) & 0x7FFF),                    \
+    (p)->twin = cur_twin;
 #define SET_TC_ALL(p, t, c)                                                    \
     SET_TC(p, t, c)                                                            \
     SET_TC(&(p)[1], t, c) SET_TC(&(p)[2], t, c) SET_TC(&(p)[3], t, c)
@@ -157,6 +165,7 @@ static int SubtractGroupEnd(int start, int run_end) {
 
 void Draw_SetTexpageMode(ParamDrawTexpageMode* p) {
     // implements SetDrawMode, SetDrawEnv
+    SOFTWARE_STATE(texpage_mode(p));
     unsigned short mode = *(u_short*)p;
     SetDither((mode & 0x200) ? 1 : 0);
     cur_tpage = mode & 0x1FF;
@@ -172,6 +181,7 @@ void Draw_SetTexpageMode(ParamDrawTexpageMode* p) {
 }
 void Draw_SetTextureWindow(unsigned int mask_x, unsigned int mask_y,
                            unsigned int off_x, unsigned int off_y) {
+    SOFTWARE_STATE(texture_window(mask_x, mask_y, off_x, off_y));
     mask_x &= 0x1F;
     mask_y &= 0x1F;
     cur_twin = TWIN_PACK(
@@ -180,6 +190,7 @@ void Draw_SetTextureWindow(unsigned int mask_x, unsigned int mask_y,
         (unsigned char)((off_y & mask_y) * 8));
 }
 void Draw_SetMask(int bit0, int bit1) {
+    SOFTWARE_STATE(mask(bit0, bit1));
     if (bit0 || bit1) {
         NOT_IMPLEMENTED;
     }

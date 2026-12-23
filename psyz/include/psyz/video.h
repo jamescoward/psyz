@@ -141,6 +141,20 @@ PsyzDitherMode Psyz_VideoGetDitheringMode(void);
 int Psyz_VideoSetDitheringMode(PsyzDitherMode mode);
 
 /**
+ * @brief Draw everything on the CPU, as the PS1 does (default: off)
+ *
+ * Blending, dithering and the mask bit work on 15-bit pixels like the PS1's,
+ * where the GPU renderer has 8 bits a channel. A few pixels on the edges of
+ * lines and of shrunk textures can still differ. It is slow, and draws at the
+ * native resolution only: use it as the reference for another renderer. Call
+ * it before the program draws anything; VRAM starts black.
+ *
+ * @param on 1 to draw in software, 0 to draw on the GPU
+ * @return 0 on success, -1 if this platform or backend has no software renderer
+ */
+int Psyz_VideoSetSoftwareRenderer(int on);
+
+/**
  * @brief Get the current aspect mode
  *
  * @return current aspect mode

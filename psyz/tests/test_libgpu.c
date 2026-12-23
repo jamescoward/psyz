@@ -408,6 +408,79 @@ ZTEST(gpu, draw_gt4) {
     ASSERT_FRAME("draw_gt4", 1, 1.0f);
 }
 
+// B + F/4 with both at 5 bits: 12 + 31/4 is 19. At 8 bits it comes to 20.
+ZTEST(gpu, software_renderer_blends_at_5_bits) {
+    DR_TPAGE* mode = (DR_TPAGE*)&cdb->drmode[0];
+    TEST_PRIMS(TILE, tiles, 2);
+    zimage frame;
+    int i;
+
+    if (Psyz_VideoSetSoftwareRenderer(1)) {
+        zskip("no software renderer");
+    }
+    PutDrawEnv(&cdb->draw);
+    PutDispEnv(&cdb->disp);
+    for (i = 0; i < 2; i++) {
+        setTile(&tiles[i]);
+        setXY0(&tiles[i], 16, 32);
+        setWH(&tiles[i], 16, 16);
+    }
+    setRGB0(&tiles[0], 12 * 8 + 7, 0, 0);
+    setRGB0(&tiles[1], 31 * 8 + 7, 0, 0);
+    setSemiTrans(&tiles[1], 1);
+    addPrim(cdb->ot, &tiles[1]);
+    SetDrawTPage(mode, 0, 0, getTPage(0, 3, 0, 0));
+    addPrim(cdb->ot, mode);
+    addPrim(cdb->ot, &tiles[0]);
+    DrawOTag(cdb->ot);
+    DrawSync(0);
+    VSync(0);
+    frame = zimage_frontbuffer();
+    Psyz_VideoSetSoftwareRenderer(0);
+    zexpect_u16_eq(19, FramePixel(&frame, 24, 40));
+    zimage_free(&frame);
+}
+
+// Bit 15 of a CLUT word is not part of the CLUT's place in VRAM.
+ZTEST(gpu, clut_bit_15_is_ignored) {
+    static const u_short colors[16] = {0, 0x03E0};
+    static u_short texels[4 * 16];
+    RECT clut_rect = {512, 216, 16, 1}, page_rect = {640, 0, 4, 16};
+    DR_MODE* mode = &cdb->drmode[0];
+    zimage frame;
+    int i;
+
+    // neither sprite shows on the PSP, not even the one without the bit
+    zskip_targets("psp");
+    for (i = 0; i < LEN(texels); i++) {
+        texels[i] = 0x1111;
+    }
+    LoadImage(&clut_rect, (u_long*)colors);
+    LoadImage(&page_rect, (u_long*)texels);
+    DrawSync(0);
+    for (i = 0; i < 2; i++) {
+        SPRT* sprt = &cdb->sprt[i];
+        setSprt(sprt);
+        setRGB0(sprt, 0x80, 0x80, 0x80);
+        setXY0(sprt, 16 + i * 32, 32);
+        setWH(sprt, 16, 16);
+        setUV0(sprt, 0, 0);
+        sprt->clut = getClut(512, 216) | (i ? 0x8000 : 0);
+        addPrim(cdb->ot, sprt);
+    }
+    SetDrawMode(mode, 0, 0, getTPage(0, 0, 640, 0), NULL);
+    addPrim(cdb->ot, mode);
+    DrawOTag(cdb->ot);
+    DrawSync(0);
+    VSync(0);
+    PutDispEnv(&cdb->disp);
+    VSync(0);
+    frame = zimage_frontbuffer();
+    zexpect_u16_eq(0x03E0, FramePixel(&frame, 24, 40));
+    zexpect_u16_eq(0x03E0, FramePixel(&frame, 56, 40));
+    zimage_free(&frame);
+}
+
 // Every pair of 5-bit values in each semi-transparency mode: the background
 // changes along x, the source along y, 2 pixels each.
 ZTEST(gpu, blend_every_pair_of_values) {
