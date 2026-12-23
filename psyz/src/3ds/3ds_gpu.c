@@ -8,12 +8,14 @@
 // neither paletted textures nor a programmable fragment stage. The design
 // follows src/psp/psp_gpu.c, which caches CLUT-expanded pages the same way.
 //
-// The CPU keeps a shadow copy of VRAM in PS1 format. Image transfers write
-// it directly; draws only mark the 16x16 blocks they touch as dirty on the
-// GPU side. Reading a dirty block back (StoreImage, MoveImage, frame capture,
-// and decoding a texture page that was drawn into) submits the frame, waits
-// for the GPU and copies the render target back: every such read is a full
-// GPU sync, counted in the statistics.
+// The CPU keeps a shadow copy of VRAM in PS1 format, and either copy of a
+// 16x16 block may be ahead of the other. Image transfers write the shadow, and
+// the block is copied to the render target only when something is drawn over
+// it or it is shown: most textures and CLUTs never are. Draws put the render
+// target ahead. Reading such a block back (StoreImage, MoveImage, frame
+// capture, and decoding a texture page that was drawn into) submits the frame,
+// waits for the GPU and copies the render target back: every such read is a
+// full GPU sync, counted in the statistics.
 //
 // At VSync the PS1 display area is scaled onto the top screen.
 //
@@ -116,16 +118,22 @@ static C3D_BufInfo buf_info;
 static C3D_Tex vram_tex; // the PS1 VRAM, render target, in VRAM
 static C3D_RenderTarget* vram_rt;
 static C3D_RenderTarget* top_rt;
-static C3D_Tex stage_tex;  // LoadImage source, tiled RGBA5551, linear memory
+static C3D_Tex stage_tex;  // blocks on their way to vram_tex, linear memory
 static C3D_Tex dither_tex; // 8x8, the 4x4 PS1 matrix twice
 static C3D_Tex rgb24_tex;  // 24-bit display modes, allocated on first use
 static C3D_Tex slot_tex[TC_SLOTS];
 static int n_slots;
 static u16* readback; // tiled copy of vram_tex, linear memory
 
-static u16* shadow;                  // PS1 VRAM as the CPU knows it
-static bool gpu_dirty[TC_VBLOCKS];   // shadow block is behind the GPU
-static u32 staged_frame[TC_VBLOCKS]; // frame whose draws read stage_tex there
+static u16* shadow; // PS1 VRAM as the CPU knows it
+// One bit for each 16x16 block, one word for each row of them. A block in both
+// was drawn and then written in part: the pixel rows in cpu_rows are the
+// shadow's, and the rest the render target's.
+static u64 gpu_ahead[TC_VBLOCKS_Y]; // drawn since the shadow last had it
+static u64 cpu_ahead[TC_VBLOCKS_Y]; // written since the render target had it
+static u16 cpu_rows[TC_VBLOCKS_Y][TC_VBLOCKS_X];
+// The 16x16 cells of stage_tex that this frame's uploads have used, in rows.
+static int stage_x, stage_y;
 static TcCache tc;
 
 static Vtx* varena;
@@ -224,6 +232,7 @@ static void BeginFrame(void) {
     frame_id++;
     Tc_BeginFrame(&tc, frame_id);
     vused = batch_first = 0;
+    stage_x = stage_y = 0;
     C3D_FrameDrawOn(vram_rt); // also resets the viewport and the scissor
     BindPipeline();
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, loc_proj, &proj_vram);
@@ -242,6 +251,14 @@ static void EndFrame(void) {
     // when written
     if (vused) {
         GSPGPU_FlushDataCache(varena, (u32)vused * sizeof(Vtx));
+    }
+    const int stage_rows = stage_y + (stage_x > 0);
+    if (stage_rows) {
+        // the first rows of the image are the last ones in memory
+        const u32 bytes =
+            (u32)stage_rows * TC_VBLOCK * VRAM_W * (u32)sizeof(u16);
+        GSPGPU_FlushDataCache(
+            (u8*)stage_tex.data + VRAM_W * VRAM_H * sizeof(u16) - bytes, bytes);
     }
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
     frame_open = false;
@@ -264,23 +281,39 @@ static void Reserve(int n) {
 
 // ===== VRAM shadow =====
 
-static void UntileBlock(int block) {
-    int bx = (block % TC_VBLOCKS_X) * TC_VBLOCK;
-    int by = (block / TC_VBLOCKS_X) * TC_VBLOCK;
-    for (int y = by; y < by + TC_VBLOCK; y++) {
-        u16* dst = &shadow[y * VRAM_W + bx];
-        for (int x = bx; x < bx + TC_VBLOCK; x++) {
-            *dst++ = Tc_Rgba5551ToPs1(
-                readback[Tc_ImageIndex((u32)x, (u32)y, VRAM_W, VRAM_H)]);
+// Bits of the blocks that hold columns x0 to x1 (inclusive, inside VRAM).
+static inline u64 BlockColumns(int x0, int x1) {
+    const int bx0 = x0 / TC_VBLOCK, bx1 = x1 / TC_VBLOCK;
+    return (~(u64)0 >> (TC_VBLOCKS_X - 1 - (bx1 - bx0))) << bx0;
+}
+
+// Copies a block of the readback to the shadow, but for the given rows.
+static void UntileBlock(int bx, int by, unsigned kept_rows) {
+    u16 kept[TC_VBLOCK][TC_VBLOCK];
+    u16* block = &shadow[(by * VRAM_W + bx) * TC_VBLOCK];
+    for (int y = 0; kept_rows && y < TC_VBLOCK; y++) {
+        memcpy(kept[y], &block[y * VRAM_W], sizeof(kept[y]));
+    }
+    for (int y = 0; y < TC_VBLOCK; y += 8) {
+        const u32 tiles = Tc_TileAt(
+            (u32)bx * TC_VBLOCK, (u32)(by * TC_VBLOCK + y), VRAM_W, VRAM_H);
+        for (int x = 0; x < TC_VBLOCK; x += 8) {
+            Tc_TileToPs1(
+                &block[y * VRAM_W + x], VRAM_W, &readback[tiles + (u32)x * 8]);
+        }
+    }
+    for (int y = 0; kept_rows >> y; y++) {
+        if (kept_rows >> y & 1) {
+            memcpy(&block[y * VRAM_W], kept[y], sizeof(kept[y]));
         }
     }
 }
 
-// Brings every dirty block of the shadow up to date with the GPU.
+// Brings the whole shadow up to date with the GPU.
 static void Readback(void) {
-    bool any = false;
-    for (int i = 0; i < TC_VBLOCKS && !any; i++) {
-        any = gpu_dirty[i];
+    u64 any = 0;
+    for (int by = 0; by < TC_VBLOCKS_Y; by++) {
+        any |= gpu_ahead[by];
     }
     if (!any) {
         return;
@@ -296,62 +329,63 @@ static void Readback(void) {
     GSPGPU_InvalidateDataCache(readback, bytes);
     fs.sync_wait += svcGetSystemTick() - t0;
     fs.readbacks++;
-    for (int i = 0; i < TC_VBLOCKS; i++) {
-        if (gpu_dirty[i]) {
-            UntileBlock(i);
-            gpu_dirty[i] = false;
+    for (int by = 0; by < TC_VBLOCKS_Y; by++) {
+        while (gpu_ahead[by]) {
+            const int bx = __builtin_ctzll(gpu_ahead[by]);
+            UntileBlock(bx, by, cpu_rows[by][bx]);
+            cpu_rows[by][bx] = 0;
+            gpu_ahead[by] &= gpu_ahead[by] - 1;
         }
     }
 }
 
-typedef struct {
-    bool any;
-} DirtyArg;
-
-static void CheckDirty(int block, void* arg) {
-    if (gpu_dirty[block]) {
-        ((DirtyArg*)arg)->any = true;
-    }
+static bool ClipToVram(int* x0, int* y0, int* x1, int* y1) {
+    *x0 = MAX(*x0, 0);
+    *y0 = MAX(*y0, 0);
+    *x1 = MIN(*x1, VRAM_W - 1);
+    *y1 = MIN(*y1, VRAM_H - 1);
+    return *x0 <= *x1 && *y0 <= *y1;
 }
 
+// Whether the shadow is behind the GPU anywhere in the rectangle.
 static bool RectDirty(int x, int y, int w, int h) {
-    DirtyArg a = {false};
-    Tc_ForEachVBlock(x, y, w, h, CheckDirty, &a);
-    return a.any;
+    int x1 = x + w - 1, y1 = y + h - 1;
+    if (!ClipToVram(&x, &y, &x1, &y1)) {
+        return false;
+    }
+    const u64 columns = BlockColumns(x, x1);
+    for (int by = y / TC_VBLOCK; by <= y1 / TC_VBLOCK; by++) {
+        if (gpu_ahead[by] & columns) {
+            return true;
+        }
+    }
+    return false;
 }
 
-static void MarkGpuBlock(int block, void* arg) {
-    (void)arg;
-    gpu_dirty[block] = true;
+// The part of [x0, x1] x [y0, y1] (inclusive) that a draw can change.
+static bool ClipToArea(int* x0, int* y0, int* x1, int* y1) {
+    *x0 = MAX(*x0, area_x0);
+    *y0 = MAX(*y0, area_y0);
+    *x1 = MIN(*x1, area_x1);
+    *y1 = MIN(*y1, area_y1);
+    return ClipToVram(x0, y0, x1, y1);
 }
 
 // A draw is about to change [x0, x1] x [y0, y1] (inclusive) on the GPU.
 static void NoteGpuWrite(int x0, int y0, int x1, int y1) {
-    x0 = MAX(x0, area_x0);
-    y0 = MAX(y0, area_y0);
-    x1 = MIN(x1, area_x1);
-    y1 = MIN(y1, area_y1);
-    x0 = MAX(x0, 0);
-    y0 = MAX(y0, 0);
-    x1 = MIN(x1, VRAM_W - 1);
-    y1 = MIN(y1, VRAM_H - 1);
-    if (x1 < x0 || y1 < y0) {
+    if (!ClipToArea(&x0, &y0, &x1, &y1)) {
         return;
     }
-    // a block that is already dirty had its version bumped when it became
-    // dirty, and nothing decoded it since: no need to bump it again
-    bool fresh = false;
-    for (int by = y0 / TC_VBLOCK; by <= y1 / TC_VBLOCK && !fresh; by++) {
-        for (int bx = x0 / TC_VBLOCK; bx <= x1 / TC_VBLOCK; bx++) {
-            if (!gpu_dirty[by * TC_VBLOCKS_X + bx]) {
-                fresh = true;
-                break;
-            }
-        }
+    // a block the GPU already had ahead had its version bumped when it got
+    // there, and nothing decoded it since: no need to bump it again
+    const u64 columns = BlockColumns(x0, x1);
+    u64 fresh = 0;
+    for (int by = y0 / TC_VBLOCK; by <= y1 / TC_VBLOCK; by++) {
+        fresh |= columns & ~gpu_ahead[by];
+        gpu_ahead[by] |= columns;
     }
     if (fresh) {
         Tc_NoteWrite(&tc, x0, y0, x1 - x0 + 1, y1 - y0 + 1);
-        Tc_ForEachVBlock(x0, y0, x1 - x0 + 1, y1 - y0 + 1, MarkGpuBlock, NULL);
     }
 }
 
@@ -843,6 +877,117 @@ static bool DitherOn(void) {
     return env_dither && dither_mode != PSYZ_DITHER_OFF;
 }
 
+// Room in this frame's staging texture for n cells side by side, else submit
+// the frame and start another.
+static void AllocStage(int n, int* x, int* y) {
+    if (stage_x + n > TC_VBLOCKS_X) {
+        stage_x = 0;
+        stage_y++;
+    }
+    if (stage_y == TC_VBLOCKS_Y) {
+        fs.forced_flushes++;
+        SyncGpu();
+        BeginFrame();
+    }
+    *x = stage_x;
+    *y = stage_y;
+    stage_x += n;
+}
+
+// A copy of [x0, x1) x [y0, y1) from the staging texture, whose texel for
+// VRAM pixel (x, y) is (x + du, y + dv), to the render target.
+static void EmitCopy(int x0, int y0, int x1, int y1, int du, int dv) {
+    PVert q[4];
+    for (int i = 0; i < 4; i++) {
+        q[i].x = i & 1 ? x1 : x0;
+        q[i].y = i & 2 ? y1 : y0;
+        q[i].u = q[i].x + du;
+        q[i].v = q[i].y + dv;
+        q[i].r = q[i].g = q[i].b = 0xFF;
+    }
+    Vtx* out = &varena[vused];
+    out[0] = MakeVtx(&q[0], false, 0xFF);
+    out[1] = MakeVtx(&q[1], false, 0xFF);
+    out[2] = MakeVtx(&q[2], false, 0xFF);
+    out[3] = MakeVtx(&q[1], false, 0xFF);
+    out[4] = MakeVtx(&q[3], false, 0xFF);
+    out[5] = MakeVtx(&q[2], false, 0xFF);
+    vused += 6;
+}
+
+// Copies columns x0 to x1 (inclusive) of the given pixel rows of n blocks side
+// by side from the shadow to the render target.
+static void UploadBlocks(int bx, int by, int n, int x0, int x1, unsigned rows) {
+    int cx, cy;
+    Reserve(TC_VBLOCK / 2 * 6); // at most every other row starts a run
+    AllocStage(n, &cx, &cy);
+    for (int j = 0; j < TC_VBLOCK; j += 8) {
+        if (!(rows >> j & 0xFF)) {
+            continue;
+        }
+        const u16* src =
+            &shadow[((by * TC_VBLOCK + j) * VRAM_W) + bx * TC_VBLOCK];
+        u16* dst = (u16*)stage_tex.data +
+                   Tc_TileAt((u32)cx * TC_VBLOCK, (u32)(cy * TC_VBLOCK + j),
+                             VRAM_W, VRAM_H);
+        for (int i = 0; i < n * TC_VBLOCK; i += 8, dst += 64) {
+            Tc_TileFromPs1(dst, src + i, VRAM_W);
+        }
+    }
+    // a copy, not a draw: no draw area, no mask (as sdl3_software.c)
+    const int sx0 = area_x0, sy0 = area_y0, sx1 = area_x1, sy1 = area_y1;
+    area_x0 = area_y0 = 0;
+    area_x1 = VRAM_W - 1;
+    area_y1 = VRAM_H - 1;
+    ApplyScissor();
+    area_x0 = sx0;
+    area_y0 = sy0;
+    area_x1 = sx1;
+    area_y1 = sy1;
+    DrawState s = {0};
+    s.tex = TEX_STAGE;
+    s.raw = true;
+    s.pass = PASS_ALL;
+    ApplyState(&s);
+    while (rows) {
+        const int first = __builtin_ctz(rows);
+        const int end = first + __builtin_ctz(~(rows >> first));
+        EmitCopy(x0, by * TC_VBLOCK + first, x1 + 1, by * TC_VBLOCK + end,
+                 (cx - bx) * TC_VBLOCK, (cy - by) * TC_VBLOCK);
+        rows &= ~0u << end;
+    }
+}
+
+#define ALL_ROWS 0xFFFFu
+
+// The rows of a block to copy to the render target when it is stale.
+static unsigned StaleRows(int bx, int by) {
+    return gpu_ahead[by] >> bx & 1 ? cpu_rows[by][bx] : ALL_ROWS;
+}
+
+// Brings the render target up to date with the shadow in every block of
+// [x0, x1] x [y0, y1] (inclusive, inside VRAM), before the GPU uses them.
+static void UploadStale(int x0, int y0, int x1, int y1) {
+    const u64 columns = BlockColumns(x0, x1);
+    for (int by = y0 / TC_VBLOCK; by <= y1 / TC_VBLOCK; by++) {
+        u64 stale = cpu_ahead[by] & columns;
+        cpu_ahead[by] &= ~stale;
+        while (stale) {
+            // neighbours with the same rows go together
+            const int bx = __builtin_ctzll(stale);
+            const unsigned rows = StaleRows(bx, by);
+            int end = bx;
+            while (end < TC_VBLOCKS_X && (stale >> end & 1) &&
+                   StaleRows(end, by) == rows) {
+                stale &= ~((u64)1 << end);
+                cpu_rows[by][end++] = 0;
+            }
+            UploadBlocks(
+                bx, by, end - bx, bx * TC_VBLOCK, end * TC_VBLOCK - 1, rows);
+        }
+    }
+}
+
 // Emits triangles (a, b, c) for n vertices of p (3 or 4) under every pass the
 // primitive needs. The vertices are clipped to s16 range by the caller. poly:
 // fill as a polygon (see SUBPX), else sample at pixel centres (lines).
@@ -860,6 +1005,11 @@ static void EmitPolygon(const PVert* p, int n, bool poly, bool textured,
         v0 = MIN(v0, p[i].v);
         v1 = MAX(v1, p[i].v);
     }
+    int cx0 = x0, cy0 = y0, cx1 = x1, cy1 = y1;
+    if (!ClipToArea(&cx0, &cy0, &cx1, &cy1)) {
+        return; // nothing of it is drawn
+    }
+    UploadStale(cx0, cy0, cx1, cy1);
     DrawState s = {0};
     s.tex = TEX_NONE;
     s.blend = semi ? (u8)BlendOf(tpage >> 5) : BLEND_NONE;
@@ -1158,94 +1308,52 @@ int Draw_PushPrim(u_long* packets, int max_len) {
 
 // ===== image transfers =====
 
-// The shadow holds what the GPU will have in every block the rectangle
-// covers whole: those blocks need no readback.
-static void MarkCovered(int x, int y, int w, int h) {
-    for (int by = y / TC_VBLOCK; by <= (y + h - 1) / TC_VBLOCK; by++) {
-        for (int bx = x / TC_VBLOCK; bx <= (x + w - 1) / TC_VBLOCK; bx++) {
-            if (bx * TC_VBLOCK >= x && by * TC_VBLOCK >= y &&
-                (bx + 1) * TC_VBLOCK <= x + w &&
-                (by + 1) * TC_VBLOCK <= y + h) {
-                gpu_dirty[by * TC_VBLOCKS_X + bx] = false;
-            }
-        }
+// Bits of the blocks in row by that the rectangle covers whole.
+static u64 CoveredBlocks(int by, int x, int y, int w, int h) {
+    const int bx0 = (x + TC_VBLOCK - 1) / TC_VBLOCK;
+    const int bx1 = (x + w) / TC_VBLOCK - 1;
+    if (by * TC_VBLOCK < y || (by + 1) * TC_VBLOCK > y + h || bx1 < bx0) {
+        return 0;
     }
+    return BlockColumns(bx0 * TC_VBLOCK, bx1 * TC_VBLOCK);
 }
 
-// Uploads [x, x+w) x [y, y+h) of the shadow through the staging texture.
-static void UploadRect(int x, int y, int w, int h) {
-    if (w <= 0 || h <= 0) {
-        return;
-    }
-    // room first, so that the frame marked below is the one that draws
-    Reserve(6);
-    // the staging texels of this frame's earlier uploads are still to be
-    // read by the GPU
-    int bx0 = x / TC_VBLOCK, bx1 = (x + w - 1) / TC_VBLOCK;
-    int by0 = y / TC_VBLOCK, by1 = (y + h - 1) / TC_VBLOCK;
-    bool busy = false;
-    for (int by = by0; by <= by1 && !busy; by++) {
-        for (int bx = bx0; bx <= bx1; bx++) {
-            if (staged_frame[by * TC_VBLOCKS_X + bx] == frame_id) {
-                busy = true;
-                break;
+// The CPU wrote the rectangle to the shadow.
+static void NoteCpuWrite(int x, int y, int w, int h) {
+    const u64 columns = BlockColumns(x, x + w - 1);
+    Tc_NoteWrite(&tc, x, y, w, h);
+    for (int by = y / TC_VBLOCK; by <= (y + h - 1) / TC_VBLOCK; by++) {
+        const u64 covered = CoveredBlocks(by, x, y, w, h);
+        u64 shared = columns & gpu_ahead[by] & ~covered;
+        gpu_ahead[by] &= ~covered;
+        cpu_ahead[by] |= columns & ~shared;
+        // The rest of these blocks is only on the GPU.
+        const int row0 = MAX(y - by * TC_VBLOCK, 0);
+        const int row1 = MIN(y + h - by * TC_VBLOCK, TC_VBLOCK);
+        const unsigned rows =
+            (ALL_ROWS << row0) & (ALL_ROWS >> (TC_VBLOCK - row1));
+        while (shared) {
+            const int bx = __builtin_ctzll(shared);
+            const u64 bit = shared & -shared;
+            const int x0 = MAX(x, bx * TC_VBLOCK);
+            const int x1 = MIN(x + w, (bx + 1) * TC_VBLOCK) - 1;
+            shared &= ~bit;
+            if (x1 - x0 + 1 == TC_VBLOCK) {
+                // whole rows: they wait for the others or for a draw
+                cpu_ahead[by] |= bit;
+                cpu_rows[by][bx] |= (u16)rows;
+                if (cpu_rows[by][bx] == ALL_ROWS) {
+                    cpu_rows[by][bx] = 0;
+                    gpu_ahead[by] &= ~bit;
+                }
+            } else if (rows & ~cpu_rows[by][bx]) {
+                UploadBlocks(bx, by, 1, x0, x1, rows);
             }
         }
-    }
-    if (busy) {
-        fs.forced_flushes++;
-        SyncGpu();
-        Reserve(6);
-    }
-    for (int by = by0; by <= by1; by++) {
-        for (int bx = bx0; bx <= bx1; bx++) {
-            staged_frame[by * TC_VBLOCKS_X + bx] = frame_id;
+        for (u64 c = covered; c; c &= c - 1) {
+            cpu_rows[by][__builtin_ctzll(c)] = 0;
         }
     }
-    u16* stage = stage_tex.data;
-    for (int j = y; j < y + h; j++) {
-        const u16* src = &shadow[j * VRAM_W];
-        for (int i = x; i < x + w; i++) {
-            stage[Tc_ImageIndex((u32)i, (u32)j, VRAM_W, VRAM_H)] =
-                Tc_Ps1ToRgba5551(src[i]);
-        }
-    }
-    const u32 strip = VRAM_W * 8 * sizeof(u16);
-    int strip0 = (VRAM_H - (y + h)) / 8, strip1 = (VRAM_H - 1 - y) / 8;
-    GSPGPU_FlushDataCache(
-        (u8*)stage + strip0 * strip, (u32)(strip1 - strip0 + 1) * strip);
-
-    // a copy, not a draw: no draw area, no mask (as sdl3_software.c)
-    int sx0 = area_x0, sy0 = area_y0, sx1 = area_x1, sy1 = area_y1;
-    area_x0 = area_y0 = 0;
-    area_x1 = VRAM_W - 1;
-    area_y1 = VRAM_H - 1;
-    ApplyScissor();
-    DrawState s = {0};
-    s.tex = TEX_STAGE;
-    s.raw = true;
-    s.pass = PASS_ALL;
-    ApplyState(&s);
-    PVert q[4];
-    for (int i = 0; i < 4; i++) {
-        q[i].x = q[i].u = x + (i & 1 ? w : 0);
-        q[i].y = q[i].v = y + (i & 2 ? h : 0);
-        q[i].r = q[i].g = q[i].b = 0xFF;
-    }
-    Vtx* out = &varena[vused];
-    out[0] = MakeVtx(&q[0], false, 0xFF);
-    out[1] = MakeVtx(&q[1], false, 0xFF);
-    out[2] = MakeVtx(&q[2], false, 0xFF);
-    out[3] = MakeVtx(&q[1], false, 0xFF);
-    out[4] = MakeVtx(&q[3], false, 0xFF);
-    out[5] = MakeVtx(&q[2], false, 0xFF);
-    vused += 6;
-    area_x0 = sx0;
-    area_y0 = sy0;
-    area_x1 = sx1;
-    area_y1 = sy1;
-    Tc_NoteWrite(&tc, x, y, w, h);
-    MarkCovered(x, y, w, h);
 }
 
 static bool ClipRect(const RECT* r, int* x, int* y, int* w, int* h) {
@@ -1266,8 +1374,8 @@ void Draw_ClearImage(RECT* rect, u_char r, u_char g, u_char b) {
     if (!ClipRect(rect, &x, &y, &w, &h)) {
         return;
     }
-    // CPU: the shadow. A block the fill covers whole is up to date after
-    // it, unless masked pixels the GPU drew survive in it.
+    // CPU: the shadow. Both copies have a block the fill covers whole after
+    // it, unless masked pixels survive in it.
     u16 color = (u16)((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10) |
                       (mask_set ? 0x8000 : 0));
     for (int j = y; j < y + h; j++) {
@@ -1316,8 +1424,14 @@ void Draw_ClearImage(RECT* rect, u_char r, u_char g, u_char b) {
     area_y1 = sy1;
 
     Tc_NoteWrite(&tc, x, y, w, h);
-    if (!mask_check) {
-        MarkCovered(x, y, w, h);
+    for (int by = y / TC_VBLOCK; !mask_check && by <= (y + h - 1) / TC_VBLOCK;
+         by++) {
+        const u64 covered = CoveredBlocks(by, x, y, w, h);
+        gpu_ahead[by] &= ~covered;
+        cpu_ahead[by] &= ~covered;
+        for (u64 c = covered; c; c &= c - 1) {
+            cpu_rows[by][__builtin_ctzll(c)] = 0;
+        }
     }
 }
 
@@ -1335,7 +1449,7 @@ void Draw_LoadImage(RECT* rect, u_long* p) {
                &src[(y + j - rect->y) * rect->w + (x - rect->x)],
                (size_t)w * sizeof(u16));
     }
-    UploadRect(x, y, w, h);
+    NoteCpuWrite(x, y, w, h);
 }
 
 void Draw_StoreImage(RECT* rect, u_long* p) {
@@ -1373,9 +1487,7 @@ void Draw_MoveImage(RECT* rect, unsigned int x, unsigned int y) {
     if (!w || !h) {
         return;
     }
-    if (RectDirty(src_x, src_y, w, h) || RectDirty(dst_x, dst_y, w, h)) {
-        // the destination too: UploadRect overwrites all of it from the
-        // shadow
+    if (RectDirty(src_x, src_y, w, h)) {
         Readback();
     }
     for (int row = 0; row < h; row++) {
@@ -1383,7 +1495,7 @@ void Draw_MoveImage(RECT* rect, unsigned int x, unsigned int y) {
                 &shadow[(src_y + row) * VRAM_W + src_x],
                 (size_t)w * sizeof(u16));
     }
-    UploadRect(dst_x, dst_y, w, h);
+    NoteCpuWrite(dst_x, dst_y, w, h);
 }
 
 void Draw_ResetBuffer(void) {}
@@ -1540,6 +1652,14 @@ static bool UpdateRgb24(void) {
 static void Present(void) {
     bool rgb24 = display_rgb24 && display_enabled && UpdateRgb24();
     BeginFrame();
+    if (display_enabled && !rgb24) {
+        const int x1 = MIN(disp_x + game_w, VRAM_W) - 1;
+        const int y1 = disp_y + ShownLines() - 1;
+        UploadStale(disp_x, disp_y, x1, MIN(y1, VRAM_H - 1));
+        if (y1 >= VRAM_H) { // the display wraps to the top of VRAM
+            UploadStale(disp_x, 0, x1, y1 - VRAM_H);
+        }
+    }
     FlushBatch();
     C3D_RenderTargetClear(top_rt, C3D_CLEAR_ALL, 0x000000FF, 0);
     if (display_enabled) {

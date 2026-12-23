@@ -3,6 +3,31 @@
 #include "3ds_texcache.h"
 #include <string.h>
 
+// Place in a tile of each image texel, row by row from the top.
+#define TILE_ROW(m)                                                            \
+    (m) + 0, (m) + 1, (m) + 4, (m) + 5, (m) + 16, (m) + 17, (m) + 20, (m) + 21
+static const uint8_t tile_order[64] = {
+    TILE_ROW(42), TILE_ROW(40), TILE_ROW(34), TILE_ROW(32),
+    TILE_ROW(10), TILE_ROW(8),  TILE_ROW(2),  TILE_ROW(0)};
+
+void Tc_TileFromPs1(uint16_t* tile, const uint16_t* image, int stride) {
+    const uint8_t* at = tile_order;
+    for (int y = 0; y < 8; y++, image += stride) {
+        for (int x = 0; x < 8; x++) {
+            tile[*at++] = Tc_Ps1ToRgba5551(image[x]);
+        }
+    }
+}
+
+void Tc_TileToPs1(uint16_t* image, int stride, const uint16_t* tile) {
+    const uint8_t* at = tile_order;
+    for (int y = 0; y < 8; y++, image += stride) {
+        for (int x = 0; x < 8; x++) {
+            image[x] = Tc_Rgba5551ToPs1(tile[*at++]);
+        }
+    }
+}
+
 void Tc_Swizzle16(uint16_t* dst, const uint16_t* src, int w, int h) {
     for (int y = 0; y < h; y++) {
         for (int x = 0; x < w; x++) {

@@ -105,6 +105,27 @@ ZTEST(tex3ds, swizzle_round_trip) {
 
 // ===== texel formats =====
 
+ZTEST(tex3ds, tiles_match_the_whole_surface) {
+    static uint16_t image[32 * 16], tiled[32 * 16], back[32 * 16];
+    for (int i = 0; i < 32 * 16; i++) {
+        image[i] = (uint16_t)(i * 2654435761u >> 13);
+    }
+    for (uint32_t y = 0; y < 16; y += 8) {
+        for (uint32_t x = 0; x < 32; x += 8) {
+            const uint32_t tile = Tc_TileAt(x, y, 32, 16);
+            Tc_TileFromPs1(&tiled[tile], &image[y * 32 + x], 32);
+            Tc_TileToPs1(&back[y * 32 + x], 32, &tiled[tile]);
+        }
+    }
+    for (uint32_t y = 0; y < 16; y++) {
+        for (uint32_t x = 0; x < 32; x++) {
+            zexpect_u16_eq(Tc_Ps1ToRgba5551(image[y * 32 + x]),
+                           tiled[Tc_ImageIndex(x, y, 32, 16)]);
+            zexpect_u16_eq(image[y * 32 + x], back[y * 32 + x]);
+        }
+    }
+}
+
 ZTEST(tex3ds, rgba5551_is_lossless) {
     for (uint32_t c = 0; c < 0x10000; c++) {
         zassert_u16_eq(c, Tc_Rgba5551ToPs1(Tc_Ps1ToRgba5551((uint16_t)c)));
