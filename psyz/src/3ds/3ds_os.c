@@ -214,6 +214,12 @@ void Psyz_3dsStatsPrint(const char* text, size_t len) {
     PrintConsole* prev = consoleSelect(&stats_console);
     console_dev->write_r(_REENT, NULL, text, len);
     consoleSelect(prev);
+    // the console flushes both screens for every line feed, through the GSP
+    // service. The statistics have none, and this is once and in the kernel.
+    svcFlushProcessDataCache(
+        CUR_PROCESS_HANDLE,
+        (ctru_u32)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL),
+        320 * 240 * 2);
 }
 
 int Psyz_QuitRequested(void) {
