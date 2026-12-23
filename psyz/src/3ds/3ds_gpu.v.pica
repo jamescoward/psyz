@@ -6,17 +6,18 @@
 ; presenting. The CPU does the GTE's work, so the shader only maps to clip
 ; space and scales the texture coordinates.
 ;
-; v0: x, y (shorts)          -> position = proj * (x, y, 0, 1)
+; v0: x, y (shorts, 1/16 pixels) -> position = proj * (x, y, 0, 1)
 ; v1: u, v (shorts, 1/16 texels) -> texcoord0 = (u, v) * uvscale.xy
 ; v2: r, g, b, a (bytes)     -> colour / 255
-; texcoord1 = (x, y) / 8: the 8x8 dither texture repeats over VRAM pixels.
+; texcoord1 = (x, y) / 8 pixels: the 8x8 dither texture repeats over VRAM
+; pixels. Positions are in 1/16 pixels.
 
 .fvec proj[4]
 .fvec uvscale
 
-.constf consts(0.00392156862745, 0.125, 0.0, 1.0)
+.constf consts(0.00392156862745, 0.0078125, 0.0, 1.0)
 .alias  inv255 consts.xxxx
-.alias  eighth consts.yyyy
+.alias  dither consts.yyyy
 
 .out outpos position
 .out outtc0 texcoord0
@@ -37,7 +38,7 @@
 	dp4 outpos.w, proj[3], r0
 
 	mul outtc0, uvscale, intc
-	mul outtc1, eighth, r0
+	mul outtc1, dither, r0
 	mul outclr, inv255, inclr
 	end
 .end
