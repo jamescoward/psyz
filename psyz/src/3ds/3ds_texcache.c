@@ -202,21 +202,6 @@ int Tc_KeySources(const TcKey* k, uint64_t blocks, TcRect out[4]) {
     return n;
 }
 
-void Tc_ForEachVBlock(
-    int x, int y, int w, int h, void (*fn)(int block, void* arg), void* arg) {
-    int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
-    int x1 = x + w > TC_VRAM_W ? TC_VRAM_W : x + w;
-    int y1 = y + h > TC_VRAM_H ? TC_VRAM_H : y + h;
-    if (x1 <= x0 || y1 <= y0) {
-        return;
-    }
-    for (int by = y0 / TC_VBLOCK; by <= (y1 - 1) / TC_VBLOCK; by++) {
-        for (int bx = x0 / TC_VBLOCK; bx <= (x1 - 1) / TC_VBLOCK; bx++) {
-            fn(by * TC_VBLOCKS_X + bx, arg);
-        }
-    }
-}
-
 void Tc_Init(TcCache* c, uint32_t* const pixels[TC_SLOTS], int n_slots) {
     memset(c, 0, sizeof(*c));
     c->n_slots = n_slots < 1 ? 1 : n_slots > TC_SLOTS ? TC_SLOTS : n_slots;
@@ -226,19 +211,53 @@ void Tc_Init(TcCache* c, uint32_t* const pixels[TC_SLOTS], int n_slots) {
     c->frame = 1;
 }
 
-typedef struct {
-    TcCache* c;
-    uint32_t v;
-} VersionArg;
-
-static void BumpBlock(int block, void* arg) {
-    VersionArg* a = arg;
-    a->c->block_version[block] = a->v;
+// Clips the rectangle to VRAM. Gives its rows of 16x16 blocks and, as bits, its
+// columns of them.
+static bool ClipToBlocks(
+    int x, int y, int w, int h, int* by0, int* by1, uint64_t* columns) {
+    const int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    const int x1 = (x + w > TC_VRAM_W ? TC_VRAM_W : x + w) - 1;
+    const int y1 = (y + h > TC_VRAM_H ? TC_VRAM_H : y + h) - 1;
+    if (x1 < x0 || y1 < y0) {
+        return false;
+    }
+    const int bx0 = x0 / TC_VBLOCK, bx1 = x1 / TC_VBLOCK;
+    *by0 = y0 / TC_VBLOCK;
+    *by1 = y1 / TC_VBLOCK;
+    *columns = (~(uint64_t)0 >> (TC_VBLOCKS_X - 1 - (bx1 - bx0))) << bx0;
+    return true;
 }
 
 void Tc_NoteWrite(TcCache* c, int x, int y, int w, int h) {
-    VersionArg a = {c, ++c->version};
-    Tc_ForEachVBlock(x, y, w, h, BumpBlock, &a);
+    int by, by1;
+    uint64_t columns;
+    bool bumped = false;
+    if (!ClipToBlocks(x, y, w, h, &by, &by1, &columns)) {
+        return;
+    }
+    for (; by <= by1; by++) {
+        for (uint64_t hit = c->source[by] & columns; hit; hit &= hit - 1) {
+            if (!bumped) {
+                c->version++;
+                bumped = true;
+            }
+            c->block_version[by * TC_VBLOCKS_X + Tc_LowBit(hit)] = c->version;
+        }
+    }
+}
+
+static void MarkSources(TcCache* c, const TcKey* key, uint64_t blocks) {
+    TcRect r[4];
+    const int n = Tc_KeySources(key, blocks, r);
+    for (int i = 0; i < n; i++) {
+        int by, by1;
+        uint64_t columns;
+        if (ClipToBlocks(r[i].x, r[i].y, r[i].w, r[i].h, &by, &by1, &columns)) {
+            for (; by <= by1; by++) {
+                c->source[by] |= columns;
+            }
+        }
+    }
 }
 
 // newest VRAM version among the 16x16 blocks of a rectangle, which may wrap
@@ -307,7 +326,22 @@ static uint32_t HashTexels(const uint16_t* vram, const TcKey* k, int block) {
     return h;
 }
 
-void Tc_BeginFrame(TcCache* c, uint32_t frame) { c->frame = frame; }
+void Tc_BeginFrame(TcCache* c, uint32_t frame) {
+    c->frame = frame;
+    if (frame % TC_TRIM_FRAMES) {
+        return;
+    }
+    memset(c->source, 0, sizeof(c->source));
+    for (int i = 0; i < c->n_slots; i++) {
+        TcEntry* e = &c->slots[i];
+        if (e->valid && frame - e->last_frame > TC_TRIM_FRAMES) {
+            e->valid = false;
+        }
+        if (e->valid) {
+            MarkSources(c, &e->key, e->decoded);
+        }
+    }
+}
 
 static bool SameKey(const TcKey* a, const TcKey* b) {
     return a->page == b->page && a->depth == b->depth && a->clut == b->clut &&
@@ -427,8 +461,11 @@ int Tc_Refresh(TcCache* c, int slot, const TcKey* key, const uint16_t* vram,
         change = need;
         c->stats.moves++;
     }
-    if (change && key->depth < 2) {
-        ExpandClut(vram, key, clut);
+    if (change) {
+        MarkSources(c, key, change);
+        if (key->depth < 2) {
+            ExpandClut(vram, key, clut);
+        }
     }
     for (uint64_t left = change; left; left &= left - 1) {
         const int b = Tc_LowBit(left);
