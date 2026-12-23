@@ -70,9 +70,13 @@
 #define POLY_BIAS_Y 7
 
 // Where a pixel's texel is from its texture coordinates: half a texel in, as on
-// the PS1, and a little more so that the GPU, which resolves about 1/128 of a
-// texel, never samples just under a whole one. See UvShift.
+// the PS1, and a little more. UV_START: enough that the GPU, which resolves
+// about 1/128 of a texel, never samples just under a whole one. UV_SLANTED: for
+// a coordinate that changes along both x and y. Whole ones fall on scattered
+// pixels then and not on whole rows of them, and what is added only takes more
+// of the pixels just below one to the next texel. See UvShift.
 #define UV_START (0.5f + 1.0f / 64)
+#define UV_SLANTED (0.5f + 1.0f / 512)
 
 typedef struct {
     s16 x, y;
@@ -969,7 +973,7 @@ static inline Vtx MakeVtx(const PVert* p, bool poly, u8 a) {
 // The PS1 interpolates texture coordinates at the pixel's top-left corner. The
 // PICA200 samples the pixel centre, which POLY_BIAS_X/Y put right of and below
 // the corner: the triangle's texture plane moves back by its gradient times
-// that offset, then on by UV_START. Results in texels.
+// that offset, then on by UV_START or UV_SLANTED. Results in texels.
 static void UvShift(
     const PVert* a, const PVert* b, const PVert* c, float* du, float* dv) {
     const float bx = (float)(b->x - a->x), by = (float)(b->y - a->y);
@@ -990,8 +994,8 @@ static void UvShift(
     // where the centre samples, from the corner, in pixels
     const float ox = (float)(SUBPX / 2 - POLY_BIAS_X) / SUBPX;
     const float oy = (float)(SUBPX / 2 - POLY_BIAS_Y) / SUBPX;
-    *du -= gux * ox + guy * oy;
-    *dv -= gvx * ox + gvy * oy;
+    *du = (gux != 0 && guy != 0 ? UV_SLANTED : UV_START) - gux * ox - guy * oy;
+    *dv = (gvx != 0 && gvy != 0 ? UV_SLANTED : UV_START) - gvx * ox - gvy * oy;
 }
 
 // The colour that modulates a texture. The PS1 cuts texel * colour / 128 down
