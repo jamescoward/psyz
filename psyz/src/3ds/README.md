@@ -116,9 +116,11 @@ many bytes in debug builds; release builds are unchanged.
   (STP). This is the PSP backend's design (`psp_gpu.c`).
 * **Cache invalidation.** VRAM is tracked in 16x16 blocks. LoadImage,
   ClearImage, MoveImage and every draw bump the version of the blocks they
-  touch. A cached page whose page or CLUT blocks changed is decoded again. If
-  a draw of the current frame still samples the old texels, the page moves to
-  another slot.
+  touch. Each 32x32 block of a cached page is checked on its own: when what it
+  was decoded from has a newer version, its texels and CLUT are hashed, and it is
+  decoded again only if the hash changed. Games upload the same CLUTs every
+  frame. If a draw of the current frame still samples the old texels, the page
+  moves to another slot.
 * **CPU shadow of VRAM.** The CPU keeps a shadow copy of VRAM, and either copy
   of a 16x16 block may be ahead of the other. Transfers write the shadow only.
   A block goes up to the render target through a staging texture when something
@@ -142,7 +144,7 @@ second:
  60.0 fps  cpu  4.10 ms  gpu  2.31 ms     <- CPU time outside waits; citro3d's GPU time
 wait: frame  0.00 sync  0.00 vbl 11.80    <- waiting for the previous frame, GPU syncs, vblank
 calls    12 verts  24006 cmdbuf  3%       <- draw calls, vertices, command buffer use
-tex hit 3998 miss 0 inv 0 dec 0.00 ms     <- page cache, per second; decode time per frame
+tex hit 3998 miss 0 same 0 dec 0.00 ms    <- page cache, per second; decode time per frame
 readback  0.0 flush  0.0 /frame           <- full GPU syncs per frame
 spu   900 us/buf, 0 underruns, core 2     <- SPU mix time per 11.6 ms buffer
 ```
