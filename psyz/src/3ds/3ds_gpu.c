@@ -119,8 +119,9 @@ static C3D_Tex vram_tex; // the PS1 VRAM, render target, in VRAM
 static C3D_RenderTarget* vram_rt;
 static C3D_RenderTarget* top_rt;
 static C3D_Tex stage_tex;  // blocks on their way to vram_tex, linear memory
-static C3D_Tex dither_tex; // 8x8, the 4x4 PS1 matrix twice
-static C3D_Tex rgb24_tex;  // 24-bit display modes, allocated on first use
+static C3D_Tex dither_tex; // 8x8, the 4x4 PS1 matrix twice, plus DITHER_BIAS
+#define DITHER_BIAS 4
+static C3D_Tex rgb24_tex; // 24-bit display modes, allocated on first use
 static C3D_Tex slot_tex[TC_SLOTS];
 static int n_slots;
 static u16* readback; // tiled copy of vram_tex, linear memory
@@ -438,11 +439,14 @@ static void ApplyBlend(const DrawState* s) {
         // both 0.5 and the destination alpha, so masked pixels still blend.
         // Their mask bit is kept.
         C3D_BlendingColor(0x80808080);
+        // 128/255 of the source and 127/255 of the destination, whose widened
+        // low bits make up for it: two halves of 128 come out a step too
+        // bright for 1 in 16 pairs of 5-bit values.
         C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_CONSTANT_COLOR,
-                       GPU_CONSTANT_COLOR, src, keep_a);
+                       GPU_ONE_MINUS_CONSTANT_COLOR, src, keep_a);
         break;
     case BLEND_ADD:
-    case BLEND_QUARTER: // the source was scaled by 1/4 in the combiner
+    case BLEND_QUARTER: // the combiner made a quarter of the source
         C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, src, GPU_ONE, src, keep_a);
         break;
     case BLEND_SUB:
@@ -490,23 +494,48 @@ static void ApplyTexEnv(const DrawState* s) {
         C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE0, 0, 0);
         C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
     }
+    // what the stages after the dither take off its bias
+    int bias = 0;
     if (s->dither) {
-        // dither_tex holds 128 + d: ADD_SIGNED adds d - 0.5/255
         env = C3D_GetTexEnv(stage++);
         C3D_TexEnvInit(env);
         C3D_TexEnvSrc(env, C3D_RGB, GPU_PREVIOUS, GPU_TEXTURE1, 0);
-        C3D_TexEnvFunc(env, C3D_RGB, GPU_ADD_SIGNED);
+        C3D_TexEnvFunc(env, C3D_RGB, GPU_ADD);
         C3D_TexEnvSrc(env, C3D_Alpha, GPU_PREVIOUS, 0, 0);
         C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
+        bias = DITHER_BIAS;
     }
-    if (s->blend == BLEND_QUARTER) {
+    // The PS1 cuts the source to 5 bits a channel before it blends, and to a
+    // quarter of that in mode 3. The fraction would otherwise add up with the
+    // low bits of the widened destination, one step too bright for each layer.
+    // (x - 4) * 32 / 255 rounds to x / 8 cut down, and (x - 16) * 8 / 255 to
+    // x / 32, for every x. Writing to the target cuts an opaque colour.
+    const bool cut = s->blend != BLEND_NONE;
+    const bool quarter = s->blend == BLEND_QUARTER;
+    bias += quarter ? 16 : cut ? 4 : 0;
+    if (bias) {
+        env = C3D_GetTexEnv(stage++);
+        C3D_TexEnvInit(env);
+        C3D_TexEnvSrc(env, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT, 0);
+        C3D_TexEnvFunc(env, C3D_RGB, GPU_SUBTRACT);
+        C3D_TexEnvSrc(env, C3D_Alpha, GPU_PREVIOUS, 0, 0);
+        C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
+        C3D_TexEnvColor(env, 0xFF000000 | (u32)bias * 0x010101);
+    }
+    if (cut) {
         env = C3D_GetTexEnv(stage++);
         C3D_TexEnvInit(env);
         C3D_TexEnvSrc(env, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT, 0);
         C3D_TexEnvFunc(env, C3D_RGB, GPU_MODULATE);
+        C3D_TexEnvScale(env, C3D_RGB, GPU_TEVSCALE_4);
         C3D_TexEnvSrc(env, C3D_Alpha, GPU_PREVIOUS, 0, 0);
         C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
-        C3D_TexEnvColor(env, 0xFF404040);
+        C3D_TexEnvColor(env, quarter ? 0xFF080808 : 0xFF202020);
+        env = C3D_GetTexEnv(stage++);
+        C3D_TexEnvInit(env);
+        C3D_TexEnvSrc(env, C3D_Both, GPU_PREVIOUS, 0, 0);
+        C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+        C3D_TexEnvScale(env, C3D_RGB, GPU_TEVSCALE_2);
     }
     if (s->set_mask) {
         env = C3D_GetTexEnv(stage++);
@@ -583,7 +612,7 @@ static void InitDitherTexture(void) {
     uint32_t img[8 * 8];
     for (int y = 0; y < 8; y++) {
         for (int x = 0; x < 8; x++) {
-            u32 d = (u32)(128 + dither[y & 3][x & 3]);
+            u32 d = (u32)(DITHER_BIAS + dither[y & 3][x & 3]);
             img[y * 8 + x] = (d << 24) | (d << 16) | (d << 8) | 0xFF;
         }
     }
@@ -836,6 +865,12 @@ static void UvShift(
     *dv -= (int)lrintf(gvx * ox + gvy * oy);
 }
 
+// The colour that modulates a texture. The PS1 cuts texel * colour / 128 down
+// and the combiner rounds texel * colour / 255 and doubles it, which comes out
+// one 5-bit step too bright for 13% of all pairs. One less makes that 5%. 128
+// stays: it is what leaves a texture as it is, and it is exact.
+static inline u8 ModulateColor(u8 c) { return c && c != 128 ? c - 1 : c; }
+
 static int BlendOf(int abr) { return BLEND_HALF + (abr & 3); }
 
 static bool DitherOn(void) {
@@ -989,6 +1024,16 @@ static void EmitPolygon(const PVert* p, int n, bool poly, bool textured,
     int n_passes = 1;
     passes[0] = s;
     const int tris = n == 4 ? 2 : 1;
+    PVert modulated[4];
+    if (textured && !raw) {
+        for (int i = 0; i < n; i++) {
+            modulated[i] = p[i];
+            modulated[i].r = ModulateColor(p[i].r);
+            modulated[i].g = ModulateColor(p[i].g);
+            modulated[i].b = ModulateColor(p[i].b);
+        }
+        p = modulated;
+    }
     // Room first: a flush after PrepareTexture would start a frame in which
     // the slot is not marked as sampled, and could be given away. Flushes
     // inside PrepareTexture leave a new frame with plenty of room.

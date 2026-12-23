@@ -182,12 +182,14 @@ These are recorded as asked; each is documented where it is implemented.
      truncate to 5 bits (seen in Azahar; not yet verified on hardware).
    * The texture combiner modulates as `2 x round(texel x colour / 255)`
      (measured in Azahar over every texel and colour), against the PS1's
-     `texel x colour / 128`. Modulation by 128 is exact; 13% of other texel
-     and colour pairs come out one 5-bit step brighter. A CPU table over the
-     vertex colours could bring that to 3%, but would be tuned to the
-     emulator's rounding; it is not done. The tests allow one step.
-   * Blending runs at 8 bits per channel.
-   * The dither texture adds `d - 0.5/255`.
+     `texel x colour / 128` cut down. Modulation by 128 is exact; other colours
+     are lowered by one, which leaves 5% of texel and colour pairs one 5-bit
+     step off instead of 13%. The tests allow one step.
+   * Blending runs at 8 bits per channel. The combiner cuts the source to 5
+     bits first, as the PS1 does, and in Azahar all four modes are then exact
+     for every pair of 5-bit values (`blend_every_pair_of_values`).
+   * The dither texture holds `d + 4`, and the combiner takes the 4 off again:
+     its signed add would be half a level too high.
 8. **Texture cache capacity.** Each page and CLUT pair a frame samples takes
    a slot. A frame that samples more pairs than there are slots misses on
    every lookup, and each miss needs a new GPU frame. With 24 slots,
