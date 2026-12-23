@@ -109,7 +109,7 @@ many bytes in debug builds; release builds are unchanged.
 * **Textures are decoded on the CPU.** The PICA200 has no paletted textures
   and no fragment shader, so 4-bit and 8-bit pages are expanded through their
   CLUT on the CPU. The page, depth, CLUT and texture window form the key, and
-  each page becomes a 256x256 RGBA8 texture. Pages are decoded lazily in
+  each page becomes 256x256 RGBA8 texels, a quarter of a texture. Pages are decoded lazily in
   32x32 blocks, only where primitives sample, into cached slots: up to 64,
   as many as fit while 4 MiB of linear memory stays free for the game. The alpha
   channel holds the texel's class: transparent, opaque or semi-transparent
@@ -201,9 +201,9 @@ These are recorded as asked; each is documented where it is implemented.
    a slot. A frame that samples more pairs than there are slots misses on
    every lookup, and each miss needs a new GPU frame. With 24 slots,
    gpu_balls (32 CLUTs) ran at 8 fps; with 64 it does not miss.
-9. **One draw call per texture.** Changing the sampled slot ends the batch,
-   so sprites that alternate CLUTs cost a draw call each (gpu_balls: one per
-   sprite). An atlas of several pages per texture would batch them.
+9. **One draw call per texture.** Four slots share a texture, and going to
+   another one ends the batch. Sprites that alternate between more CLUTs than
+   that cost a draw call each.
 10. **Not implemented:**
    * texture page flip bits (logged once);
    * horizontal grids other than 1:1;

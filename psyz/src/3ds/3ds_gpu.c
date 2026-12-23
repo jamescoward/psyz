@@ -139,7 +139,10 @@ static C3D_Tex rgb24_tex; // 24-bit display modes, allocated on first use
 // A copy of the render target's blocks that primitives sample as 15-bit pages,
 // at the same place as in VRAM. The GPU can't sample what it draws to.
 static C3D_Tex page_tex;
-static C3D_Tex slot_tex[TC_SLOTS];
+// SLOTS_PER_TEX pages on top of each other in each texture: primitives with
+// different pages often go in the same draw call then.
+#define SLOTS_PER_TEX 4
+static C3D_Tex slot_tex[TC_SLOTS / SLOTS_PER_TEX];
 static int n_slots;
 static u16* readback; // tiled copy of vram_tex, linear memory
 
@@ -748,13 +751,17 @@ static bool InitPlatform(void) {
     // as many page slots as linear memory allows, keeping some for the game
     // (NDSP buffers and the like)
     uint32_t* pixels[TC_SLOTS];
-    const size_t slot_bytes = TC_PAGE_SIZE * TC_PAGE_SIZE * sizeof(u32);
+    const size_t page_texels = TC_PAGE_SIZE * TC_PAGE_SIZE;
     while (ok && n_slots < TC_SLOTS &&
-           linearSpaceFree() >= slot_bytes + LINEAR_RESERVE &&
-           C3D_TexInit(
-               &slot_tex[n_slots], TC_PAGE_SIZE, TC_PAGE_SIZE, GPU_RGBA8)) {
-        pixels[n_slots] = slot_tex[n_slots].data;
-        n_slots++;
+           linearSpaceFree() >=
+               SLOTS_PER_TEX * page_texels * sizeof(u32) + LINEAR_RESERVE &&
+           C3D_TexInit(&slot_tex[n_slots / SLOTS_PER_TEX], TC_PAGE_SIZE,
+                       SLOTS_PER_TEX * TC_PAGE_SIZE, GPU_RGBA8)) {
+        // the image's last rows come first
+        uint32_t* data = slot_tex[n_slots / SLOTS_PER_TEX].data;
+        for (int i = SLOTS_PER_TEX - 1; i >= 0; i--) {
+            pixels[n_slots++] = data + (size_t)i * page_texels;
+        }
     }
     ok = ok && n_slots >= MIN_SLOTS;
     if (ok) {
@@ -805,7 +812,7 @@ void Psyz_3dsGpuShutdown(void) {
     if (rgb24_tex.data) {
         C3D_TexDelete(&rgb24_tex);
     }
-    for (int i = 0; i < n_slots; i++) {
+    for (int i = 0; i < n_slots / SLOTS_PER_TEX; i++) {
         C3D_TexDelete(&slot_tex[i]);
     }
     n_slots = 0;
@@ -1251,7 +1258,9 @@ static int BeginPrim(Prim* m, DrawState passes[2]) {
         if (slot == TC_NO_SLOT || !classes) {
             return 0; // no classes: every texel is transparent
         }
-        s.tex = (s8)slot;
+        s.tex = (s8)(slot / SLOTS_PER_TEX);
+        m->page_x = 0;
+        m->page_y = slot % SLOTS_PER_TEX * TC_PAGE_SIZE;
         if (!m->semi) {
             s.pass = PASS_OPAQUE;
         } else if (classes == TC_HAS_STP) {
@@ -1317,7 +1326,7 @@ static void EmitPolygon(PVert* p, int n, bool poly, bool textured, bool raw,
             p[i].g = ModulateColor(p[i].g, m.from_page);
             p[i].b = ModulateColor(p[i].b, m.from_page);
         }
-        for (int i = 0; i < n && m.from_page; i++) {
+        for (int i = 0; i < n; i++) {
             p[i].u += m.page_x;
             p[i].v += m.page_y;
         }
@@ -1482,6 +1491,46 @@ static int PushLine(u_long* words, int max_len, int code) {
     return at;
 }
 
+static void EmitRect(
+    PVert o, int w, int h, bool textured, bool raw, bool semi, u16 clut) {
+    // sprites are not dithered (sdl3_software.c's RasterSprite)
+    Prim m = {textured, raw, semi,        false,       cur_tpage,
+              clut,     o.x, o.y,         o.x + w - 1, o.y + h - 1,
+              o.u,      o.v, o.u + w - 1, o.v + h - 1};
+    DrawState passes[2];
+    const int n_passes = BeginPrim(&m, passes);
+    if (!n_passes) {
+        return;
+    }
+    if (textured && !raw) {
+        o.r = ModulateColor(o.r, m.from_page);
+        o.g = ModulateColor(o.g, m.from_page);
+        o.b = ModulateColor(o.b, m.from_page);
+    }
+    if (textured) {
+        o.u += m.page_x;
+        o.v += m.page_y;
+    }
+    // what UvShift gives for one texel a pixel
+    const float du = UV_START - (float)(SUBPX / 2 - POLY_BIAS_X) / SUBPX;
+    const float dv = UV_START - (float)(SUBPX / 2 - POLY_BIAS_Y) / SUBPX;
+    const Vtx a = MakeVtxUv(&o, true, TC_ALPHA_OPAQUE, du, dv);
+    Vtx b = a, c = a, d;
+    b.x = (s16)MIN(a.x + w * SUBPX, 32767);
+    b.u = a.u + (float)w;
+    c.y = (s16)MIN(a.y + h * SUBPX, 32767);
+    c.v = a.v + (float)h;
+    d = b;
+    d.y = c.y;
+    d.v = c.v;
+    Vtx* out = &varena[vused];
+    out[0] = a;
+    out[1] = out[3] = b;
+    out[2] = out[5] = c;
+    out[4] = d;
+    EndPrim(passes, n_passes, 6);
+}
+
 static int PushRect(u_long* words, int max_len, int code) {
     const bool textured = (code & TEXTURED) != 0;
     const bool semi = (code & SEMITRANSP) != 0;
@@ -1518,42 +1567,15 @@ static int PushRect(u_long* words, int max_len, int code) {
     if (w <= 0 || h <= 0) {
         return at;
     }
-    // sprites are not dithered (sdl3_software.c's RasterSprite)
-    Prim m = {textured, raw, semi,        false,       cur_tpage,
-              clut,     o.x, o.y,         o.x + w - 1, o.y + h - 1,
-              o.u,      o.v, o.u + w - 1, o.v + h - 1};
-    DrawState passes[2];
-    const int n_passes = BeginPrim(&m, passes);
-    if (!n_passes) {
-        return at;
+    // The part past the page's last row comes from its first ones, but in the
+    // texture another page follows.
+    for (; textured && o.v + h > TC_PAGE_SIZE; o.v = 0) {
+        const int part = TC_PAGE_SIZE - o.v;
+        EmitRect(o, w, part, true, raw, semi, clut);
+        o.y += part;
+        h -= part;
     }
-    if (textured && !raw) {
-        o.r = ModulateColor(o.r, m.from_page);
-        o.g = ModulateColor(o.g, m.from_page);
-        o.b = ModulateColor(o.b, m.from_page);
-    }
-    if (m.from_page) {
-        o.u += m.page_x;
-        o.v += m.page_y;
-    }
-    // what UvShift gives for one texel a pixel
-    const float du = UV_START - (float)(SUBPX / 2 - POLY_BIAS_X) / SUBPX;
-    const float dv = UV_START - (float)(SUBPX / 2 - POLY_BIAS_Y) / SUBPX;
-    const Vtx a = MakeVtxUv(&o, true, TC_ALPHA_OPAQUE, du, dv);
-    Vtx b = a, c = a, d;
-    b.x = (s16)MIN(a.x + w * SUBPX, 32767);
-    b.u = a.u + (float)w;
-    c.y = (s16)MIN(a.y + h * SUBPX, 32767);
-    c.v = a.v + (float)h;
-    d = b;
-    d.y = c.y;
-    d.v = c.v;
-    Vtx* out = &varena[vused];
-    out[0] = a;
-    out[1] = out[3] = b;
-    out[2] = out[5] = c;
-    out[4] = d;
-    EndPrim(passes, n_passes, 6);
+    EmitRect(o, w, h, textured, raw, semi, clut);
     return at;
 }
 
