@@ -607,6 +607,58 @@ ZTEST(gpu, move_drawn_pixels) {
     zimage_free(&frame);
 }
 
+// Images inside an ordering table: a palette that changes between two sprites
+// that use it, then an odd number of pixels.
+ZTEST(gpu, load_image_in_ordering_table) {
+    static u_short texels[16 * 16 / 4];
+    TEST_PRIMS(DR_LOAD, loads, 2);
+    TEST_PRIMS(SPRT_16, sprts, 2);
+    zimage frame;
+    RECT texture = {320, 0, 4, 16}, clut = {320, 100, 16, 1};
+    RECT entry = {321, 100, 2, 1}, odd = {200, 64, 3, 1};
+    u_short colors[16] = {0, 0x001F};
+    int i;
+
+    for (i = 0; i < (int)LEN(texels); i++) {
+        texels[i] = i & 1 ? 0x2222 : 0x1111;
+    }
+    LoadImage(&texture, (u_long*)texels);
+    LoadImage(&clut, (u_long*)colors);
+    SetDrawLoad(&loads[0], &entry);
+    loads[0].p[0] = 0x7C0003E0;
+    SetDrawLoad(&loads[1], &odd);
+    loads[1].p[0] = 0x001F7C00;
+    loads[1].p[1] = 0x000003E0;
+    SetDrawMode(&cdb->drmode[0], 0, 0, getTPage(0, 0, 320, 0), NULL);
+    ClearOTagR(cdb->ot, 5);
+    for (i = 0; i < 2; i++) {
+        setSprt16(&sprts[i]);
+        setRGB0(&sprts[i], 0x80, 0x80, 0x80);
+        setXY0(&sprts[i], 64 + i * 32, 64);
+        setUV0(&sprts[i], 0, 0);
+        sprts[i].clut = getClut(320, 100);
+    }
+    addPrim(&cdb->ot[4], &cdb->drmode[0]);
+    addPrim(&cdb->ot[3], &sprts[0]);
+    addPrim(&cdb->ot[2], &loads[0]);
+    addPrim(&cdb->ot[1], &sprts[1]);
+    addPrim(&cdb->ot[0], &loads[1]);
+    DrawOTag(&cdb->ot[4]);
+    DrawSync(0);
+    VSync(0);
+    PutDispEnv(&cdb->disp);
+    frame = zimage_frontbuffer();
+    zassert_s32_eq(SCREEN_WIDTH, frame.width);
+    zexpect_s32_eq(1, IsColor(0x001F, FramePixel(&frame, 65, 70)));
+    zexpect_s32_eq(1, IsColor(0x03E0, FramePixel(&frame, 97, 70)));
+    zexpect_s32_eq(1, IsColor(0x7C00, FramePixel(&frame, 101, 70)));
+    zexpect_s32_eq(1, IsColor(0x7C00, FramePixel(&frame, 200, 64)));
+    zexpect_s32_eq(1, IsColor(0x001F, FramePixel(&frame, 201, 64)));
+    zexpect_s32_eq(1, IsColor(0x03E0, FramePixel(&frame, 202, 64)));
+    zexpect_s32_eq(1, IsColor(0, FramePixel(&frame, 203, 64)));
+    zimage_free(&frame);
+}
+
 // Every pair of 5-bit values in each semi-transparency mode: the background
 // changes along x, the source along y, 2 pixels each.
 ZTEST(gpu, blend_every_pair_of_values) {

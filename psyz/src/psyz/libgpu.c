@@ -23,7 +23,35 @@ typedef enum {
 
 static void GPU_clear_cache() { NOT_IMPLEMENTED; }
 
-static void GPU_write_image() { NOT_IMPLEMENTED; }
+// An image inside a packet: the pixels follow the command. Returns the number
+// of words it takes. Drawing before it has to use the old pixels.
+static int GPU_write_image(u_long* buf, int len) {
+    RECT rect;
+    u_long* pixels = &buf[3];
+    int words;
+    if (len < 3) {
+        return len;
+    }
+    rect.x = (short)(buf[1] & 0x3FF);
+    rect.y = (short)((buf[1] >> 16) & 0x1FF);
+    rect.w = (short)((((buf[2] & 0xFFFF) - 1) & 0x3FF) + 1);
+    rect.h = (short)((((buf[2] >> 16) - 1) & 0x1FF) + 1);
+    words = (rect.w * rect.h + 1) / 2;
+    if (words > len - 3) {
+        WARNF("image of %d words in a packet of %d", words, len);
+        return len;
+    }
+    if (sizeof(u_long) != sizeof(u32)) {
+        // one GP0 word per u_long: put the pixels next to each other
+        for (int i = 0; i < words; i++) {
+            u32 word = (u32)pixels[i];
+            memcpy((u8*)pixels + i * sizeof(word), &word, sizeof(word));
+        }
+    }
+    Draw_FlushBuffer();
+    Draw_LoadImage(&rect, pixels);
+    return 3 + words;
+}
 
 static void GPU_read_image() { NOT_IMPLEMENTED; }
 
@@ -95,7 +123,7 @@ static void DispatchPackets(u_long* buf, int len) {
             i += 3;
             break;
         case 0xA0: // write image
-            GPU_write_image();
+            i += GPU_write_image(&buf[i], len - i) - 1;
             break;
         case 0xC0: // read image
             GPU_read_image();
@@ -137,6 +165,9 @@ static void DispatchPackets(u_long* buf, int len) {
                 WARNF("custom command %02X returned invalid length %d", code,
                       consumed);
                 break;
+            }
+            if (code >= 0x04 && code <= 0x1E) {
+                break; // no-ops: some games' packets end in such words
             }
             WARNF("unsupported command %02X", code);
         }

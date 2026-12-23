@@ -736,6 +736,7 @@ static ClutEntry* FindOrCreateClut(u16 clut, u8 bpp) {
             g_clut[idx][CLUT_BLEND_PASS][i] = c & 0x8000 ? opaque : cut;
         }
         psp_dcache_writeback(g_clut[idx], sizeof(g_clut[0]));
+        bound_clut = NULL; // the GE may hold the old colors of this entry
         found->dirty = false;
     }
     found->last_used = ++cache_clock;
