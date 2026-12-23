@@ -124,42 +124,61 @@ static void ExpandClut(const uint16_t* vram, const TcKey* k, uint32_t* out) {
     }
 }
 
+// Decodes a tile whose image row y starts at src + y * TC_VRAM_W. TEXEL(x) is
+// texel x of the row, as RGBA8. seen collects the texels' bits, and edge those
+// that differ from the bit above: bit 6 is set for an opaque texel only.
+#define PUT(at, x)                                                             \
+    c = TEXEL(x);                                                              \
+    row[at] = c;                                                               \
+    seen |= c;                                                                 \
+    edge |= c ^ (c >> 1);
+#define DECODE_TILE(LOAD_ROW)                                                  \
+    for (int y = 0; y < 8; y++, src += TC_VRAM_W) {                            \
+        uint32_t* row = &tile[tile_order[y * 8]];                              \
+        uint32_t c;                                                            \
+        LOAD_ROW;                                                              \
+        PUT(0, 0)                                                              \
+        PUT(1, 1) PUT(4, 2) PUT(5, 3) PUT(16, 4) PUT(17, 5) PUT(20, 6)         \
+            PUT(21, 7)                                                         \
+    }
+
 // clut: from ExpandClut, unused for 15-bit pages and with a texture window.
 static unsigned DecodeBlock(
     const uint16_t* vram, const TcKey* k, const uint32_t* clut, int bx, int by,
     uint32_t* dst) {
     const uint16_t* block = BlockStart(vram, k, bx, by);
-    unsigned seen = 0; // bit alpha / 64 of every texel
+    uint32_t seen = 0, edge = 0;
     for (int ty = 0; ty < TC_BLOCK; ty += 8) {
         for (int tx = 0; tx < TC_BLOCK; tx += 8) {
             uint32_t* tile = &dst[Tc_TileAt(
                 (uint32_t)(bx * TC_BLOCK + tx), (uint32_t)(by * TC_BLOCK + ty),
                 TC_PAGE_SIZE, TC_PAGE_SIZE)];
-            const uint8_t* at = tile_order;
             const uint16_t* src =
                 block + ty * TC_VRAM_W + tx * block_w[k->depth] / TC_BLOCK;
-            for (int y = 0; y < 8; y++, src += TC_VRAM_W) {
-                for (int x = 0; x < 8; x++) {
-                    uint32_t c;
-                    if (k->twin) {
-                        c = Tc_TexelRgba8(
-                            Tc_SampleVram(vram, k, bx * TC_BLOCK + tx + x,
-                                          by * TC_BLOCK + ty + y));
-                    } else if (k->depth == 0) {
-                        c = clut[src[x >> 2] >> ((x & 3) * 4) & 15];
-                    } else if (k->depth == 1) {
-                        c = clut[src[x >> 1] >> ((x & 1) * 8) & 255];
-                    } else {
-                        c = Tc_TexelRgba8(src[x]);
-                    }
-                    seen |= 1u << (c >> 6 & 3);
-                    tile[*at++] = c;
-                }
+            if (k->twin) {
+#define TEXEL(x)                                                               \
+    Tc_TexelRgba8(Tc_SampleVram(                                               \
+        vram, k, bx* TC_BLOCK + tx + (x), by * TC_BLOCK + ty + y))
+                DECODE_TILE()
+#undef TEXEL
+            } else if (k->depth == 0) {
+#define TEXEL(x) clut[texels >> ((x) * 4) & 15]
+                DECODE_TILE(
+                    const uint32_t texels = src[0] | (uint32_t)src[1] << 16)
+#undef TEXEL
+            } else if (k->depth == 1) {
+#define TEXEL(x) clut[src[(x) / 2] >> ((x) % 2 * 8) & 255]
+                DECODE_TILE()
+#undef TEXEL
+            } else {
+#define TEXEL(x) Tc_TexelRgba8(src[x])
+                DECODE_TILE()
+#undef TEXEL
             }
         }
     }
-    return (seen >> (TC_ALPHA_OPAQUE >> 6) & 1 ? TC_HAS_OPAQUE : 0) |
-           (seen >> (TC_ALPHA_STP >> 6) & 1 ? TC_HAS_STP : 0);
+    return (edge & TC_ALPHA_OPAQUE ? TC_HAS_OPAQUE : 0) |
+           (seen & 0x80 ? TC_HAS_STP : 0);
 }
 
 unsigned Tc_DecodeBlock(
