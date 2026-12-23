@@ -1224,8 +1224,69 @@ static void NCCS(unsigned int cmd) {
     NCCS_CORE(sf, lm, V0);
     FLAG_UPDATE_ERROR();
 }
+// One row of the light matrix times a vector, as MAC (shifted right by 12) and
+// clamped to 0..7FFF. The three products can't overflow the PS1's 44 bits.
+#define LIGHT_ROW(out, row, x, y, z, bit, f)                                   \
+    do {                                                                       \
+        int lr_h, lr_low;                                                      \
+        MAC44(lr_h, lr_low, 0, MAC_MUL((row)[0], x), MAC_MUL((row)[1], y),     \
+              MAC_MUL((row)[2], z), 0, f);                                     \
+        (void)lr_low;                                                          \
+        SAT_FLAG(out, lr_h, 0, 0x7FFF, bit, f);                                \
+    } while (0)
+
+// One channel of a vertex's color: the color matrix, then the vertex color.
+#define COLOR_ROW(mac, ir, row, bk, c, l1, l2, l3, idx, f)                     \
+    do {                                                                       \
+        int cr_h, cr_low;                                                      \
+        MAC44(cr_h, cr_low, bk, MAC_MUL((row)[0], l1), MAC_MUL((row)[1], l2),  \
+              MAC_MUL((row)[2], l3), idx, f);                                  \
+        (void)cr_low;                                                          \
+        SAT_FLAG(ir, cr_h, 0, 0x7FFF, FLAG_IR1_SAT >> (idx), f);               \
+        (mac) = (((c) << 4) * (ir)) >> 12;                                     \
+        SAT_FLAG(ir, mac, 0, 0x7FFF, FLAG_IR1_SAT >> (idx), f);                \
+    } while (0)
+
+// NCCT with sf and lm set, as libgte's functions and macros give it.
+static void ncct_sf_lm(void) {
+    const SVECTOR* const v[3] = {&V0, &V1, &V2};
+    const CVECTOR c = RGBC;
+    unsigned int rgb[3], f = 0;
+    int mac1 = 0, mac2 = 0, mac3 = 0, ir1 = 0, ir2 = 0, ir3 = 0;
+    for (int i = 0; i < 3; i++) {
+        const int x = v[i]->vx, y = v[i]->vy, z = v[i]->vz;
+        int l1, l2, l3, r, g, b;
+        LIGHT_ROW(l1, L1.m[0], x, y, z, FLAG_IR1_SAT, f);
+        LIGHT_ROW(l2, L1.m[1], x, y, z, FLAG_IR2_SAT, f);
+        LIGHT_ROW(l3, L1.m[2], x, y, z, FLAG_IR3_SAT, f);
+        COLOR_ROW(mac1, ir1, L2.m[0], L1.t[0], c.r, l1, l2, l3, 0, f);
+        COLOR_ROW(mac2, ir2, L2.m[1], L1.t[1], c.g, l1, l2, l3, 1, f);
+        COLOR_ROW(mac3, ir3, L2.m[2], L1.t[2], c.b, l1, l2, l3, 2, f);
+        SAT_FLAG(r, mac1 >> 4, 0, 0xFF, FLAG_COL_R_SAT, f);
+        SAT_FLAG(g, mac2 >> 4, 0, 0xFF, FLAG_COL_G_SAT, f);
+        SAT_FLAG(b, mac3 >> 4, 0, 0xFF, FLAG_COL_B_SAT, f);
+        rgb[i] = (unsigned)r | (unsigned)g << 8 | (unsigned)b << 16 |
+                 (unsigned)c.cd << 24;
+    }
+    MAC1 = mac1;
+    MAC2 = mac2;
+    MAC3 = mac3;
+    IR1 = (short)ir1;
+    IR2 = (short)ir2;
+    IR3 = (short)ir3;
+    RGB0 = rgb[0];
+    RGB1 = rgb[1];
+    RGB2 = rgb[2];
+    FLAG = f;
+    FLAG_UPDATE_ERROR();
+}
+
 static void NCCT(unsigned int cmd) {
     int sf = (cmd >> 19) & 1, lm = (cmd >> 10) & 1;
+    if (sf && lm) {
+        ncct_sf_lm();
+        return;
+    }
     FLAG = 0;
     NCCS_CORE(sf, lm, V0);
     NCCS_CORE(sf, lm, V1);
