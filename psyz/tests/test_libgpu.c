@@ -559,38 +559,40 @@ ZTEST(gpu, drawn_pixels_as_a_texture) {
 }
 
 // MoveImage of pixels that were just drawn, on whole tiles and off them, then
-// drawing over the source. Some renderers set bit 15 of what they draw, and
-// some can only read back what is on the screen.
+// drawing over the source. Some renderers set bit 15 of what they draw.
 ZTEST(gpu, move_drawn_pixels) {
-    DRAWENV env;
-    RECT rect = {256, 64, 32, 16};
-    RECT odd = {259, 66, 20, 9}, page = {128, 64, 192, 128};
+    zimage frame;
+    RECT rect = {192, 64, 32, 16};
+    RECT odd = {195, 66, 20, 9}, page = {64, 64, 192, 128};
 
     ClearImage(&page, 0, 0, 0);
-    SetDefDrawEnv(&env, 0, 0, 320, 240);
-    PutDrawEnv(&env);
-    DrawTileAt(256, 64, 0xF8, 0, 0, 0);
-    DrawTileAt(272, 64, 0, 0xF8, 0, 0);
-    DrawTileAt(160, 64, 0, 0, 0xF8, 0);
-    MoveImage(&rect, 136, 72);
-    MoveImage(&odd, 137, 109);
+    DrawTileAt(192, 64, 0xF8, 0, 0, 0);
+    DrawTileAt(208, 64, 0, 0xF8, 0, 0);
+    DrawTileAt(96, 64, 0, 0, 0xF8, 0);
+    MoveImage(&rect, 72, 72);
+    MoveImage(&odd, 73, 109);
     DrawSync(0);
-    DrawTileAt(256, 64, 0xF8, 0xF8, 0xF8, 0);
-    zexpect_u16_eq(0x7FFF, PixelAt(256, 64) & 0x7FFF);
-    zexpect_u16_eq(0, PixelAt(135, 72) & 0x7FFF);
-    zexpect_u16_eq(0x001F, PixelAt(136, 72) & 0x7FFF);
-    zexpect_u16_eq(0x001F, PixelAt(151, 87) & 0x7FFF);
-    zexpect_u16_eq(0x03E0, PixelAt(152, 72) & 0x7FFF);
-    zexpect_u16_eq(0x03E0, PixelAt(167, 79) & 0x7FFF);
-    zexpect_u16_eq(
-        0x7C00, PixelAt(168, 72) & 0x7FFF); // the blue tile beside it
-    zexpect_u16_eq(0, PixelAt(152, 88) & 0x7FFF);
-    zexpect_u16_eq(0x001F, PixelAt(137, 109) & 0x7FFF);
-    zexpect_u16_eq(0x001F, PixelAt(149, 117) & 0x7FFF);
-    zexpect_u16_eq(0x03E0, PixelAt(150, 109) & 0x7FFF);
-    zexpect_u16_eq(0x03E0, PixelAt(156, 117) & 0x7FFF);
-    zexpect_u16_eq(0, PixelAt(157, 109) & 0x7FFF);
-    zexpect_u16_eq(0, PixelAt(150, 118) & 0x7FFF);
+    DrawTileAt(192, 64, 0xF8, 0xF8, 0xF8, 0);
+    VSync(0);
+    PutDispEnv(&cdb->disp);
+    frame = zimage_frontbuffer();
+    zassert_s32_eq(SCREEN_WIDTH, frame.width);
+    zexpect_u16_eq(0x7FFF, FramePixel(&frame, 192, 64) & 0x7FFF);
+    zexpect_u16_eq(0, FramePixel(&frame, 71, 72) & 0x7FFF);
+    zexpect_u16_eq(0x001F, FramePixel(&frame, 72, 72) & 0x7FFF);
+    zexpect_u16_eq(0x001F, FramePixel(&frame, 87, 87) & 0x7FFF);
+    zexpect_u16_eq(0x03E0, FramePixel(&frame, 88, 72) & 0x7FFF);
+    zexpect_u16_eq(0x03E0, FramePixel(&frame, 103, 79) & 0x7FFF);
+    zexpect_u16_eq(0x7C00, FramePixel(&frame, 104, 72) &
+                               0x7FFF); // the blue tile beside it
+    zexpect_u16_eq(0, FramePixel(&frame, 88, 88) & 0x7FFF);
+    zexpect_u16_eq(0x001F, FramePixel(&frame, 73, 109) & 0x7FFF);
+    zexpect_u16_eq(0x001F, FramePixel(&frame, 85, 117) & 0x7FFF);
+    zexpect_u16_eq(0x03E0, FramePixel(&frame, 86, 109) & 0x7FFF);
+    zexpect_u16_eq(0x03E0, FramePixel(&frame, 92, 117) & 0x7FFF);
+    zexpect_u16_eq(0, FramePixel(&frame, 93, 109) & 0x7FFF);
+    zexpect_u16_eq(0, FramePixel(&frame, 86, 118) & 0x7FFF);
+    zimage_free(&frame);
 }
 
 // Images inside an ordering table: a palette that changes between two sprites
