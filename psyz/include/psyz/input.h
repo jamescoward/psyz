@@ -74,6 +74,27 @@ void Psyz_PadsGet(int port, char* dst, int len);
  */
 void Psyz_PadsSet(int port, const char* src, int len);
 
+/** @brief A button of the 3DS and the PS1 button it presses */
+typedef struct {
+    unsigned int key; /**< One of libctru's KEY_* bits */
+    unsigned int pad; /**< One of libetc's PAD* bits */
+} Psyz3dsButton;
+
+/**
+ * @brief Replace the 3DS's table of buttons
+ *
+ * Without it each button presses the PS1 button in the same place, so A is
+ * circle and B is cross. A program whose game confirms with another button can
+ * give a table of its own. A button that isn't in the table does nothing, and
+ * the analogue sticks stay as they are.
+ *
+ * Only the 3DS backend has this function.
+ *
+ * @param map The new table, which is not copied, or NULL for the usual one
+ * @param count Number of entries in @p map
+ */
+void Psyz_3dsSetButtons(const Psyz3dsButton* map, int count);
+
 #ifdef __cplusplus
 }
 #endif

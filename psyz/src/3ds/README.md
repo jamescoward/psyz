@@ -72,7 +72,8 @@ relative path missing on the SD card is looked up in the romfs.
 
 **Controls.** Positions match the PS1 pad: X is triangle, B is cross, Y is
 square, A is circle. L and R are L1 and R1, ZL and ZR are L2 and R2. The
-Circle Pad and C-stick are the analogue sticks.
+Circle Pad and C-stick are the analogue sticks. A program can give another
+table of buttons with `Psyz_3dsSetButtons`.
 
 **HOME and sleep.** HOME opens the HOME Menu at the game's next VSync; closing
 the program from there ends it. While the HOME Menu is open or the console

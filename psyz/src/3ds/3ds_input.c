@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 // New 3DS input: the HID buttons map to a PS1 pad on port 0 by position
 // (B = Cross, A = Circle, Y = Square, X = Triangle), L/R to L1/R1 and the
-// New 3DS ZL/ZR to L2/R2. The Circle Pad drives the left analog stick and the
-// C-stick the right one. Port 1 always reports as disconnected.
+// New 3DS ZL/ZR to L2/R2, unless Psyz_3dsSetButtons gave another table. The
+// Circle Pad drives the left analog stick and the C-stick the right one. Port 1
+// always reports as disconnected.
 #include "3ds_ctru.h"
 #include <psyz.h>
+#include <psyz/input.h>
 #include <psyz/log.h>
 #include <libetc.h>
 #include <string.h>
@@ -14,12 +16,7 @@ void MyPadInit(int mode) {
     (void)mode;
 }
 
-typedef struct {
-    u32 key;
-    u_long pad;
-} KeyMap;
-
-static const KeyMap key_map[] = {
+static const Psyz3dsButton by_position[] = {
     {KEY_X, PADRup},       {KEY_B, PADRdown},       {KEY_Y, PADRleft},
     {KEY_A, PADRright},    {KEY_DUP, PADLup},       {KEY_DDOWN, PADLdown},
     {KEY_DLEFT, PADLleft}, {KEY_DRIGHT, PADLright}, {KEY_L, PADL1},
@@ -27,11 +24,21 @@ static const KeyMap key_map[] = {
     {KEY_START, PADstart}, {KEY_SELECT, PADselect},
 };
 
+#define BY_POSITION_COUNT ((int)(sizeof(by_position) / sizeof(*by_position)))
+
+static const Psyz3dsButton* buttons = by_position;
+static int buttons_count = BY_POSITION_COUNT;
+
+void Psyz_3dsSetButtons(const Psyz3dsButton* map, int count) {
+    buttons = map ? map : by_position;
+    buttons_count = map ? count : BY_POSITION_COUNT;
+}
+
 u_long Psyz_3dsMapKeys(u32 keys) {
     u_long pressed = 0;
-    for (size_t i = 0; i < sizeof(key_map) / sizeof(*key_map); i++) {
-        if (keys & key_map[i].key) {
-            pressed |= key_map[i].pad;
+    for (int i = 0; i < buttons_count; i++) {
+        if (keys & buttons[i].key) {
+            pressed |= buttons[i].pad;
         }
     }
     return pressed;
