@@ -777,16 +777,15 @@ ZTEST(gpu, blend_every_pair_of_values) {
 // drawn at once, and the right one with a transfer after each primitive.
 ZTEST(gpu, alternating_blend_modes_keep_the_order) {
     enum { SIZE = 96, FAN = 24, PRIMS = 240 };
-    static u_short left[SIZE * SIZE], right[SIZE * SIZE];
     static const unsigned char modes[] = {2, 1, 2, 1, 1, 0, 3};
     static const signed char ring[8][2] = {
         {40, 0},  {28, 28},   {0, 40},  {-28, 28},
         {-40, 0}, {-28, -28}, {0, -40}, {28, -28}};
     TEST_PRIMS(POLY_F3, tris, PRIMS * 2);
     TEST_PRIMS(DR_MODE, tpages, PRIMS);
-    RECT rect = {0, 0, SIZE, SIZE};
-    unsigned seed = 1;
-    int i, k, copy, wrong = 0;
+    zimage frame;
+    unsigned seed;
+    int i, k, copy, wrong = 0, drawn = 0;
 
     for (i = 0; i < PRIMS; i++) {
         short xy[6];
@@ -825,27 +824,27 @@ ZTEST(gpu, alternating_blend_modes_keep_the_order) {
     DrawOTag(cdb->ot);
     DrawSync(0);
     for (i = 0; i < PRIMS; i++) {
-        RECT pixel = {SIZE, 0, 2, 1};
+        RECT rect = {SIZE, 0, 2, 1};
+        u_long pixels[1];
         ClearOTag(cdb->ot, OTSIZE);
         addPrim(cdb->ot, &tris[i * 2 + 1]);
         addPrim(cdb->ot, &tpages[i]);
         DrawOTag(cdb->ot);
         DrawSync(0);
-        StoreImage(&pixel, (u_long*)right);
+        StoreImage(&rect, pixels);
         DrawSync(0);
     }
-    StoreImage(&rect, (u_long*)left);
-    DrawSync(0);
-    rect.x = SIZE;
-    StoreImage(&rect, (u_long*)right);
-    DrawSync(0);
-    k = 0;
+    VSync(0);
+    PutDispEnv(&cdb->disp);
+    frame = zimage_frontbuffer();
     for (i = 0; i < SIZE * SIZE; i++) {
-        wrong += left[i] != right[i];
-        k += left[i] != 0;
+        const int left = FramePixel(&frame, i % SIZE, i / SIZE);
+        wrong += left != FramePixel(&frame, SIZE + i % SIZE, i / SIZE);
+        drawn += left != 0;
     }
+    zimage_free(&frame);
     zexpect_s32_eq(0, wrong);
-    zexpect_s32_gt(SIZE * SIZE / 2, k); // most of it was drawn on
+    zexpect_s32_gt(SIZE * SIZE / 2, drawn); // most of it was drawn on
 }
 
 ZTEST(gpu, draw_sprt_8bpp) {
