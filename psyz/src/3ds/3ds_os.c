@@ -77,6 +77,7 @@ void __wrap___system_allocateHeaps(void) {
 static volatile int quit_requested;
 static bool is_new3ds;
 static PrintConsole stats_console;
+static PrintConsole* log_console;
 static int link_sock = -1;
 static ctru_u32* soc_buffer;
 static const devoptab_t* console_dev; // the bottom screen console
@@ -217,7 +218,7 @@ __attribute__((constructor(101))) static void Startup(void) {
     gfxInitDefault();
     // the top screen shows the game, the bottom one the renderer's frame
     // statistics (top 6 rows, see 3ds_gpu.c) and the log under them
-    PrintConsole* log_console = consoleInit(GFX_BOTTOM, NULL);
+    log_console = consoleInit(GFX_BOTTOM, NULL);
     consoleInit(GFX_BOTTOM, &stats_console);
     consoleSetWindow(&stats_console, 0, 0, 40, PSYZ_3DS_STATS_ROWS);
     consoleSetWindow(
@@ -243,6 +244,10 @@ __attribute__((constructor(101))) static void Startup(void) {
     char cwd[256];
     INFOF("%s 3DS, data in %s", is_new3ds ? "New" : "old",
           getcwd(cwd, sizeof(cwd)) ? cwd : "?");
+}
+
+void Psyz_3dsSetLogBuffer(unsigned short* pixels) {
+    log_console->frameBuffer = stats_console.frameBuffer = pixels;
 }
 
 bool Psyz_3dsIsNew3ds(void) { return is_new3ds; }
@@ -329,6 +334,7 @@ void Psyz_3dsPollSystem(void) {
     if (paused) {
         INFOF("resumed after %.0f ms in the HOME Menu or asleep",
               Psyz_3dsTicksToUs(paused) / 1000.0);
+        Psyz_3dsGpuResumed();
     }
 }
 

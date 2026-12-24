@@ -75,6 +75,13 @@ square, A is circle. L and R are L1 and R1, ZL and ZR are L2 and R2. The
 Circle Pad and C-stick are the analogue sticks. A program can give another
 table of buttons with `Psyz_3dsSetButtons`.
 
+**The bottom screen.** A program can take it over with
+`Psyz_3dsSetLowerScreen`: for a panel of its own (`Psyz_3dsLoadPanel`), or for the
+PS1's display on top of the panel. `Psyz_3dsHoldUpperScreen` keeps the top
+screen's last picture there meanwhile, at half brightness. The log can go to
+memory instead (`Psyz_3dsSetLogBuffer`). A panel that doesn't change is drawn
+once. Without these calls the bottom screen shows the log and the statistics.
+
 **HOME and sleep.** HOME opens the HOME Menu at the game's next VSync; closing
 the program from there ends it. While the HOME Menu is open or the console
 sleeps, no time passes for the PS1: the root counters and the vblank
