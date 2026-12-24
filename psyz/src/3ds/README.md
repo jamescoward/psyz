@@ -136,8 +136,9 @@ many bytes in debug builds; release builds are unchanged.
   otherwise it reads back). A 15-bit page that was drawn into is copied the same
   way to a second 1024x512 texture and sampled there, since the GPU can't sample
   what it draws to. That texture has no alpha classes, so the combiner works out
-  which texels are transparent, and every primitive takes two passes. With a
-  texture window or the mask bit settings on, the page is read back and decoded.
+  which texels are transparent, and every primitive takes two passes. One copy
+  takes a whole picture: games draw it in strips with a page each. With a texture
+  window or the mask check on, the page is read back and decoded.
 * **Fixed-function emulation.** Semi-transparency, the mask bit, dithering
   and texture modulation are built from the texture combiner, the alpha test
   and blending. See the comments in `3ds_gpu.c`.

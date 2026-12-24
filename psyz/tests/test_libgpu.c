@@ -516,13 +516,21 @@ static u_short PixelAt(int x, int y) {
     return pixels[(y & 31) * 32 + (x & 31)];
 }
 
+static void SetMaskBits(DR_STP* p, int bits) {
+    setlen(p, 2);
+    p->code[0] = 0xE6000000 | bits;
+    p->code[1] = 0;
+}
+
 // A 15-bit page that was drawn: 16 pixels each of red, green with the STP bit,
-// and nothing, sampled onto blue.
+// and nothing, sampled onto blue. Then all of it again with the mask bit
+// forced.
 ZTEST(gpu, drawn_pixels_as_a_texture) {
     TEST_PRIMS(SPRT, sprts, 1);
     DRAWENV env;
     RECT page = {640, 0, 64, 64};
-    int semi;
+    TEST_PRIMS(DR_STP, masks, 2);
+    int step;
 
     if (!ztest_is_target("ps1;3ds") && Psyz_VideoSetSoftwareRenderer(1)) {
         zskip("the mask bit is not implemented");
@@ -533,10 +541,16 @@ ZTEST(gpu, drawn_pixels_as_a_texture) {
     PutDrawEnv(&env);
     DrawTileAt(640, 0, 0xF8, 0, 0, 0);
     DrawTileAt(656, 0, 0, 0xF8, 0, 1);
-    for (semi = 0; semi < 3; semi++) {
-        const int y = 64 + semi * 32;
+    SetMaskBits(&masks[0], 1);
+    SetMaskBits(&masks[1], 0);
+    for (step = 0; step < 6; step++) {
+        const int semi = step % 3;
+        const u_short forced = step < 3 ? 0 : 0x8000;
+        const int y = 64 + step * 32;
         if (semi == 2) { // drawn again: the texture changes with it
             DrawTileAt(640, 0, 0x40, 0x40, 0x40, 0);
+        } else {
+            DrawTileAt(640, 0, 0xF8, 0, 0, 0);
         }
         DrawTileAt(32, y, 0, 0, 0x80, 0);
         DrawTileAt(48, y, 0, 0, 0x80, 0);
@@ -548,8 +562,13 @@ ZTEST(gpu, drawn_pixels_as_a_texture) {
         setXY0(sprts, 32, y);
         setWH(sprts, 48, 16);
         setUV0(sprts, 0, 0);
+        if (forced) {
+            DrawPrim(&masks[0]);
+        }
         DrawList(&cdb->drmode[0], sprts, NULL);
-        zexpect_u16_eq(semi == 2 ? 0x2108 : 0x001F, PixelAt(40, y + 8));
+        DrawPrim(&masks[1]);
+        zexpect_u16_eq(
+            (semi == 2 ? 0x2108 : 0x001F) | forced, PixelAt(40, y + 8));
         zexpect_u16_eq(semi == 1 ? 0xC3E0 : 0x83E0, PixelAt(56, y + 8));
         zexpect_u16_eq(0x4000, PixelAt(72, y + 8));
     }
@@ -605,12 +624,6 @@ ZTEST(gpu, move_drawn_pixels) {
     zexpect_s32_eq(1, IsColor(0, FramePixel(&frame, 93, 109)));
     zexpect_s32_eq(1, IsColor(0, FramePixel(&frame, 86, 118)));
     zimage_free(&frame);
-}
-
-static void SetMaskBits(DR_STP* p, int bits) {
-    setlen(p, 2);
-    p->code[0] = 0xE6000000 | bits;
-    p->code[1] = 0;
 }
 
 // Moves and loads set bit 15 of what they write while GP0(E6h) says so, and

@@ -571,7 +571,7 @@ static void ApplyBlend(const DrawState* s) {
     const GPU_BLENDFACTOR src =
         s->check_mask ? GPU_ONE_MINUS_DST_ALPHA : GPU_ONE;
     const GPU_BLENDFACTOR keep_a = s->check_mask ? GPU_DST_ALPHA : GPU_ZERO;
-    if (s->tex == TEX_PAGE && s->pass == PASS_NOSTP) {
+    if (s->tex == TEX_PAGE && s->pass == PASS_NOSTP && !s->set_mask) {
         // the alpha that passed the test is not the mask bit, which is 0
         C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO,
                        GPU_ZERO, GPU_ZERO);
@@ -608,7 +608,7 @@ static void ApplyBlend(const DrawState* s) {
 static void ApplyAlphaTest(const DrawState* s) {
     const int force = s->set_mask ? 0x80 : 0;
     if (s->tex == TEX_PAGE) {
-        C3D_AlphaTest(true, GPU_GREATER, 0); // see ApplyPageAlpha
+        C3D_AlphaTest(true, GPU_GREATER, force); // see ApplyPageAlpha
         return;
     }
     switch (s->pass) {
@@ -630,7 +630,8 @@ static void ApplyAlphaTest(const DrawState* s) {
 // page_tex has no alpha classes, only the STP bit as its alpha. The alpha
 // channel of the first three stages works out whether a texel is in the class
 // of the pass: r + g + b - a is above 0 for one without the STP bit that isn't
-// transparent (0x0000), and a for one with it.
+// transparent (0x0000), and a for one with it. A stage after them adds 0x80 to
+// force the mask bit, and the alpha test takes it off again.
 static void ApplyPageAlpha(int pass) {
     C3D_TexEnv* env = C3D_GetTexEnv(0);
     C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE0, GPU_TEXTURE0, 0);
@@ -736,6 +737,9 @@ static void ApplyTexEnv(unsigned want) {
         C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
         C3D_TexEnvScale(env, C3D_RGB, GPU_TEVSCALE_2);
     }
+    while ((want & ENV_PAGE) && stage < 3) {
+        C3D_TexEnvInit(C3D_GetTexEnv(stage++)); // for ApplyPageAlpha
+    }
     if (want & ENV_SET_MASK) {
         env = C3D_GetTexEnv(stage++);
         C3D_TexEnvInit(env);
@@ -794,7 +798,7 @@ static void ApplyState(const DrawState* s) {
         cur_env = env;
     }
     if (!old || old->blend != s->blend || old->check_mask != s->check_mask ||
-        page_changed) {
+        old->set_mask != s->set_mask || page_changed) {
         ApplyBlend(s);
     }
     if (!old || old->pass != s->pass || old->set_mask != s->set_mask ||
@@ -1316,7 +1320,7 @@ typedef struct {
 // Whether the primitive samples a 15-bit page that the GPU drew into. If it
 // does, page_tex gets the pixels.
 static bool PreparePage(Prim* m) {
-    if (!(m->tpage & 0x100) || twin || mask_set || mask_check) {
+    if (!(m->tpage & 0x100) || twin || mask_check) {
         return false;
     }
     m->page_x = (m->tpage & 15) * 64;
@@ -1338,7 +1342,7 @@ static bool PreparePage(Prim* m) {
     // copy the box around everything the GPU drew there and this one needs.
     const u64 page = BlockColumns(m->page_x, MIN(m->page_x + 256, VRAM_W) - 1);
     int by0 = y0 / TC_VBLOCK, by1 = y1 / TC_VBLOCK;
-    u64 box = columns;
+    u64 box = columns, beside = 0;
     for (int by = m->page_y / TC_VBLOCK; by < (m->page_y + 256) / TC_VBLOCK;
          by++) {
         const u64 drawn = page & gpu_ahead[by] & ~page_ready[by];
@@ -1347,6 +1351,18 @@ static bool PreparePage(Prim* m) {
             by0 = MIN(by0, by);
             by1 = MAX(by1, by);
         }
+        beside |= gpu_ahead[by] & ~page_ready[by];
+    }
+    // A picture is wider than a page, and is often drawn in strips with a page
+    // each: what lies beside goes along, but not from another picture to the
+    // one being drawn.
+    int ax0 = 0, ay0 = m->page_y, ax1 = VRAM_W - 1, ay1 = m->page_y + 255;
+    if (ClipToArea(&ax0, &ay0, &ax1, &ay1) &&
+        !(BlockColumns(ax0, ax1) & columns)) {
+        beside &= ~BlockColumns(ax0, ax1);
+    }
+    for (u64 more = beside; more; box |= more) {
+        more = (box << 1 | box >> 1) & beside & ~box;
     }
     const int px0 = Tc_LowBit(box) * TC_VBLOCK;
     const int px1 = (Tc_HighBit(box) + 1) * TC_VBLOCK;
@@ -1562,6 +1578,16 @@ static inline void EndPrim(const DrawState* passes, int n, int count) {
     }
 }
 
+// Whether the four vertices are an upright rectangle that shows a texel for
+// each pixel. The texels of its right and bottom edges are not sampled then.
+static bool IsPlainCopy(const PVert* p) {
+    const int w = p[1].x - p[0].x, h = p[2].y - p[0].y;
+    return w > 0 && h > 0 && p[2].x == p[0].x && p[3].x == p[1].x &&
+           p[1].y == p[0].y && p[3].y == p[2].y && p[1].u - p[0].u == w &&
+           p[2].v - p[0].v == h && p[2].u == p[0].u && p[3].u == p[1].u &&
+           p[1].v == p[0].v && p[3].v == p[2].v;
+}
+
 // Emits triangles (a, b, c) for n vertices of p (3 or 4). The vertices are
 // clipped to s16 range by the caller. poly: fill as a polygon (see SUBPX), else
 // sample at pixel centres (lines).
@@ -1579,6 +1605,10 @@ static void EmitPolygon(PVert* p, int n, bool poly, bool textured, bool raw,
         m.u1 = MAX(m.u1, p[i].u);
         m.v0 = MIN(m.v0, p[i].v);
         m.v1 = MAX(m.v1, p[i].v);
+    }
+    if (textured && n == 4 && IsPlainCopy(p)) {
+        m.u1--;
+        m.v1--;
     }
     DrawState passes[2];
     const int n_passes = BeginPrim(&m, passes);
