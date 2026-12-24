@@ -326,6 +326,72 @@ unsigned char* Psyz_VideoAllocCapturedFrame(int* w, int* h);
  */
 unsigned char* Psyz_VideoAllocVramDump(int* w, int* h);
 
+/** @brief What the lower screen of the 3DS shows */
+typedef enum {
+    /** The log and the renderer's statistics (default). The renderer leaves the
+     * screen alone. */
+    PSYZ_3DS_LOWER_LOG,
+    /** The panel, a picture that the program draws */
+    PSYZ_3DS_LOWER_PANEL,
+    /** The PS1's display, over the panel */
+    PSYZ_3DS_LOWER_DISPLAY,
+} Psyz3dsLowerScreen;
+
+/**
+ * @brief Choose what the lower screen shows from the next VSync on
+ *
+ * The upper screen always shows the PS1's display, unless
+ * Psyz_3dsHoldUpperScreen is on.
+ *
+ * Only the 3DS backend has this function and the four after it.
+ *
+ * @param mode The new mode
+ * @return 0 on success, -1 if there is no memory for it
+ */
+int Psyz_3dsSetLowerScreen(Psyz3dsLowerScreen mode);
+
+/**
+ * @brief Keep the upper screen's last picture there, at half brightness
+ *
+ * @param on 1 to keep it. After 0 the upper screen shows the PS1's display
+ * again as soon as that is enabled (SetDispMask).
+ */
+void Psyz_3dsHoldUpperScreen(int on);
+
+/**
+ * @brief Set where PSYZ_3DS_LOWER_DISPLAY shows the PS1's display
+ *
+ * The display is scaled to that rectangle of the 320x240 screen. It takes all
+ * of the screen without this call.
+ */
+void Psyz_3dsSetLowerArea(int x, int y, int w, int h);
+
+/**
+ * @brief Draw a part of the panel, which is black at first
+ *
+ * It takes a while, so it is for a panel that rarely changes.
+ *
+ * @param x Left edge of the part, on the 320x240 panel
+ * @param y Top edge
+ * @param w Width
+ * @param h Height
+ * @param pixels Its pixels, row by row, in the PS1's 15-bit format
+ * @return 0 on success, -1 if the part isn't inside the panel or there is no
+ * memory for it
+ */
+int Psyz_3dsLoadPanel(int x, int y, int w, int h, const unsigned short* pixels);
+
+/**
+ * @brief Write the log and the statistics to memory, not to the lower screen
+ *
+ * Call it before showing anything else there. The program can then copy the
+ * pixels to the screen when it wants to show them.
+ *
+ * @param pixels 240x320 RGB565 pixels as libctru's framebuffers have them:
+ * columns from the left, each from the bottom up. It must stay valid.
+ */
+void Psyz_3dsSetLogBuffer(unsigned short* pixels);
+
 #ifdef __cplusplus
 }
 #endif

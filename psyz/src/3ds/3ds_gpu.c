@@ -19,7 +19,8 @@
 // don't need one: MoveImage of drawn pixels, and 15-bit pages that were drawn
 // into, which are sampled from a copy of the render target (page_tex).
 //
-// At VSync the PS1 display area is scaled onto the top screen.
+// At VSync the PS1 display area is scaled onto the top screen, or onto the
+// bottom one (Psyz_3dsSetLowerScreen).
 //
 // From P3P3DS (platform/3ds/gpu_renderer.cpp,
 // https://github.com/endercodezz/P3P3DS, MIT, Copyright (c) 2026 endercodezz
@@ -42,6 +43,8 @@
 
 #define TOP_W 400
 #define TOP_H 240
+#define BOTTOM_W 320
+#define BOTTOM_H 240
 #define CMDBUF_BYTES 0x100000
 #define VERTEX_BYTES 0x100000
 // linear memory left to the game after the page slots, and the fewest slots
@@ -92,6 +95,7 @@ enum {
     TEX_RGB24 = -4, // the 24-bit display texture (presenting)
     TEX_PAGE = -5,  // drawn 15-bit pages, see page_tex
     TEX_COPY = -6,  // page_tex, for moving its pixels as they are
+    TEX_PANEL = -7, // the program's picture for the bottom screen (presenting)
 };
 enum {
     BLEND_NONE = 0,
@@ -129,13 +133,15 @@ static bool is_init;
 static shaderProgram_s program;
 static DVLB_s* shader_dvlb;
 static int loc_proj, loc_uvscale;
-static C3D_Mtx proj_vram, proj_top;
+static C3D_Mtx proj_vram, proj_top, proj_bottom;
 static C3D_AttrInfo attr_info;
 static C3D_BufInfo buf_info;
 
 static C3D_Tex vram_tex; // the PS1 VRAM, render target, in VRAM
 static C3D_RenderTarget* vram_rt;
 static C3D_RenderTarget* top_rt;
+static C3D_RenderTarget* bottom_rt; // made on first use, as is panel_tex
+static C3D_Tex panel_tex;
 static C3D_Tex stage_tex;  // blocks on their way to vram_tex, linear memory
 static C3D_Tex dither_tex; // 8x8, the 4x4 PS1 matrix twice, plus DITHER_BIAS
 #define DITHER_BIAS 4
@@ -203,6 +209,16 @@ static PsyzVsyncMode vsync_mode = PSYZ_VSYNC_AUTO;
 static PsyzDitherMode dither_mode = PSYZ_DITHER_AUTO;
 static PsyzAspectMode aspect_mode = PSYZ_ASPECT_DISPLAY;
 static PsyzAnchor video_anchor = PSYZ_ANCHOR_CENTER;
+
+static Psyz3dsLowerScreen lower_mode = PSYZ_3DS_LOWER_LOG;
+typedef struct {
+    int x, y, w, h;
+} Area;
+static Area lower_area = {0, 0, BOTTOM_W, BOTTOM_H};
+static bool lower_dirty; // the panel isn't on the bottom screen as it is now
+// The top screen keeps its last picture, at half brightness once dimmed: while
+// the program wants it, and then until the display is enabled.
+static bool hold_top, top_held, top_dimmed;
 
 // ===== instrumentation =====
 
@@ -580,6 +596,8 @@ static C3D_Tex* TexOf(int tex) {
     case TEX_PAGE:
     case TEX_COPY:
         return &page_tex;
+    case TEX_PANEL:
+        return &panel_tex;
     default:
         return &place_tex[tex];
     }
@@ -838,14 +856,16 @@ static void MakeVramProjection(void) {
     proj_vram.r[1].y = 2.0f / (VRAM_H * SUBPX);
     proj_vram.r[1].w = -1.0f;
     proj_vram.r[3].w = 1.0f;
-    // the top screen target is 240x400 and rotated: x and y in screen
-    // pixels, y = 0 at the top
+    // the screens' targets are 240x400 and 240x320 and rotated: x and y in
+    // screen pixels, y = 0 at the top
     C3D_Mtx ortho, scale;
     Mtx_OrthoTilt(&ortho, 0.0f, TOP_W, TOP_H, 0.0f, 0.0f, 1.0f, true);
     Mtx_Identity(&scale);
     scale.r[0].x = 1.0f / SUBPX;
     scale.r[1].y = 1.0f / SUBPX;
     Mtx_Multiply(&proj_top, &ortho, &scale);
+    Mtx_OrthoTilt(&ortho, 0.0f, BOTTOM_W, BOTTOM_H, 0.0f, 0.0f, 1.0f, true);
+    Mtx_Multiply(&proj_bottom, &ortho, &scale);
 }
 
 static void InitDitherTexture(void) {
@@ -962,6 +982,13 @@ void Psyz_3dsGpuShutdown(void) {
     C3D_FrameBegin(0); // wait for the GPU
     C3D_FrameEnd(0);
     C3D_RenderTargetDelete(top_rt);
+    if (bottom_rt) {
+        C3D_RenderTargetDelete(bottom_rt);
+        bottom_rt = NULL;
+    }
+    if (panel_tex.data) {
+        C3D_TexDelete(&panel_tex);
+    }
     C3D_RenderTargetDelete(vram_rt);
     C3D_TexDelete(&vram_tex);
     C3D_TexDelete(&page_tex);
@@ -2371,7 +2398,98 @@ static bool UpdateRgb24(void) {
     return true;
 }
 
+// Starts drawing to a screen's target, in screen pixels.
+static void DrawOnScreen(C3D_RenderTarget* target, const C3D_Mtx* proj) {
+    FlushBatch();
+    C3D_FrameDrawOn(target);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, loc_proj, proj);
+    C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    state_valid = false; // the target changed
+}
+
+// Fills to on the screen with from of the state's texture, or with black when
+// it has none.
+static void DrawQuad(const DrawState* s, Area from, Area to) {
+    static const u8 corners[6] = {0, 1, 2, 1, 3, 2};
+    ApplyState(s);
+    if (s->tex != TEX_NONE) {
+        // the colour is the texel as is: alpha (the mask bit) must not show
+        C3D_TexEnv* env = C3D_GetTexEnv(0);
+        C3D_TexEnvSrc(env, C3D_Alpha, GPU_CONSTANT, 0, 0);
+        C3D_TexEnvColor(env, 0xFFFFFFFF);
+    }
+    if (vused + 6 <= vcap) {
+        for (int i = 0; i < 6; i++) {
+            const int right = corners[i] & 1, down = corners[i] >> 1;
+            const PVert v = {.x = to.x + (right ? to.w : 0),
+                             .y = to.y + (down ? to.h : 0),
+                             .u = from.x + (right ? from.w : 0),
+                             .v = from.y + (down ? from.h : 0)};
+            varena[vused++] = MakeVtx(&v, false, 0xFF);
+        }
+    }
+    FlushBatch();
+    state_valid = false; // and what DrawQuad set itself
+}
+
+// The PS1 display area, scaled to a rectangle of the screen drawn on.
+static void DrawDisplay(bool rgb24, Area to) {
+    const Area from = {rgb24 ? 0 : disp_x, rgb24 ? 0 : disp_y, game_w,
+                       ShownLines()};
+    DrawState s = {0};
+    s.tex = rgb24 ? TEX_RGB24 : TEX_VRAM;
+    s.raw = true;
+    s.pass = PASS_ALL;
+    s.linear = to.w != from.w || to.h != from.h;
+    DrawQuad(&s, from, to);
+}
+
+static void PresentTop(bool rgb24) {
+    if (top_held) {
+        // drawn on without clearing it: the target still has the last picture
+        DrawOnScreen(top_rt, &proj_top);
+        if (!top_dimmed) {
+            const Area all = {0, 0, TOP_W, TOP_H};
+            DrawState s = {0};
+            s.tex = TEX_NONE;
+            s.blend = BLEND_HALF;
+            DrawQuad(&s, all, all);
+            top_dimmed = true;
+        }
+        return;
+    }
+    FlushBatch();
+    C3D_RenderTargetClear(top_rt, C3D_CLEAR_ALL, 0x000000FF, 0);
+    DrawOnScreen(top_rt, &proj_top); // also when only the clear is shown
+    if (display_enabled) {
+        Area to;
+        PresentRect(&to.x, &to.y, &to.w, &to.h);
+        DrawDisplay(rgb24, to);
+    }
+}
+
+static void PresentBottom(bool rgb24) {
+    const bool display = lower_mode == PSYZ_3DS_LOWER_DISPLAY;
+    if (lower_mode == PSYZ_3DS_LOWER_LOG || (!display && !lower_dirty)) {
+        return; // the screen keeps what it shows
+    }
+    const Area all = {0, 0, BOTTOM_W, BOTTOM_H};
+    DrawState s = {0};
+    s.tex = TEX_PANEL;
+    s.raw = true;
+    s.pass = PASS_ALL;
+    DrawOnScreen(bottom_rt, &proj_bottom);
+    DrawQuad(&s, all, all);
+    if (display && display_enabled) {
+        DrawDisplay(rgb24, lower_area);
+    }
+    lower_dirty = false;
+}
+
 static void Present(void) {
+    if (top_held && !hold_top && display_enabled) {
+        top_held = false; // the PS1 shows a picture again
+    }
     bool rgb24 = display_rgb24 && display_enabled && UpdateRgb24();
     BeginFrame();
     if (display_enabled && !rgb24) {
@@ -2382,50 +2500,8 @@ static void Present(void) {
             UploadStale(disp_x, 0, x1, y1 - VRAM_H);
         }
     }
-    FlushBatch();
-    C3D_RenderTargetClear(top_rt, C3D_CLEAR_ALL, 0x000000FF, 0);
-    if (display_enabled) {
-        int x, y, w, h;
-        PresentRect(&x, &y, &w, &h);
-        C3D_FrameDrawOn(top_rt);
-        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, loc_proj, &proj_top);
-        C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
-        DrawState s = {0};
-        s.tex = rgb24 ? TEX_RGB24 : TEX_VRAM;
-        s.raw = true;
-        s.pass = PASS_ALL;
-        const int lines = ShownLines();
-        s.linear = w != game_w || h != lines;
-        state_valid = false; // the target changed
-        ApplyState(&s);
-        // the colour is the texel as is: alpha (the mask bit) must not show
-        C3D_TexEnv* env = C3D_GetTexEnv(0);
-        C3D_TexEnvSrc(env, C3D_Alpha, GPU_CONSTANT, 0, 0);
-        C3D_TexEnvColor(env, 0xFFFFFFFF);
-        int sx = rgb24 ? 0 : disp_x, sy = rgb24 ? 0 : disp_y;
-        PVert q[4];
-        for (int i = 0; i < 4; i++) {
-            q[i].x = x + (i & 1 ? w : 0);
-            q[i].y = y + (i & 2 ? h : 0);
-            q[i].u = sx + (i & 1 ? game_w : 0);
-            q[i].v = sy + (i & 2 ? lines : 0);
-            q[i].r = q[i].g = q[i].b = 0xFF;
-        }
-        if (vused + 6 <= vcap) {
-            Vtx* out = &varena[vused];
-            out[0] = MakeVtx(&q[0], false, 0xFF);
-            out[1] = MakeVtx(&q[1], false, 0xFF);
-            out[2] = MakeVtx(&q[2], false, 0xFF);
-            out[3] = MakeVtx(&q[1], false, 0xFF);
-            out[4] = MakeVtx(&q[3], false, 0xFF);
-            out[5] = MakeVtx(&q[2], false, 0xFF);
-            vused += 6;
-        }
-        FlushBatch();
-    } else {
-        C3D_FrameDrawOn(top_rt); // so that the cleared target is shown
-    }
-    state_valid = false;
+    PresentTop(rgb24);
+    PresentBottom(rgb24);
     EndFrame();
 }
 
@@ -2612,6 +2688,80 @@ PsyzAnchor Psyz_VideoGetAnchor(void) { return video_anchor; }
 PsyzRect Psyz_VideoGetDrawArea(void) {
     return Psyz_RectFromSize(0, 0, game_w, game_h);
 }
+
+// The bottom screen's target and the panel. They are only made for programs
+// that use them.
+static bool InitBottom(void) {
+    if (bottom_rt) {
+        return true;
+    }
+    if (!is_init && !InitPlatform()) {
+        return false;
+    }
+    if (!panel_tex.data && !C3D_TexInit(&panel_tex, 512, 256, GPU_RGBA5551)) {
+        LOG_ONCE("no memory for the bottom screen's panel");
+        return false;
+    }
+    memset(panel_tex.data, 0, panel_tex.size);
+    C3D_TexFlush(&panel_tex);
+    bottom_rt = C3D_RenderTargetCreate(BOTTOM_H, BOTTOM_W, GPU_RB_RGBA8, -1);
+    if (!bottom_rt) {
+        LOG_ONCE("no memory for the bottom screen");
+        return false;
+    }
+    // the console that the log goes to made the screen RGB565, with one buffer
+    gfxSetDoubleBuffering(GFX_BOTTOM, true);
+    C3D_RenderTargetSetOutput(
+        bottom_rt, GFX_BOTTOM, GFX_LEFT,
+        GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) |
+            GX_TRANSFER_RAW_COPY(0) |
+            GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
+            GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) |
+            GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
+    return true;
+}
+
+int Psyz_3dsSetLowerScreen(Psyz3dsLowerScreen mode) {
+    if (mode != PSYZ_3DS_LOWER_LOG && !InitBottom()) {
+        return -1;
+    }
+    lower_mode = mode;
+    lower_dirty = true;
+    return 0;
+}
+
+void Psyz_3dsHoldUpperScreen(int on) {
+    hold_top = on != 0;
+    if (hold_top && !top_held) {
+        top_held = true;
+        top_dimmed = false;
+    }
+}
+
+void Psyz_3dsSetLowerArea(int x, int y, int w, int h) {
+    lower_area = (Area){x, y, w, h};
+}
+
+int Psyz_3dsLoadPanel(
+    int x, int y, int w, int h, const unsigned short* pixels) {
+    if (x < 0 || y < 0 || x + w > BOTTOM_W || y + h > BOTTOM_H ||
+        !InitBottom()) {
+        return -1;
+    }
+    BeginFrame(); // the GPU may still draw the last frame from this texture
+    u16* dst = panel_tex.data;
+    for (int j = y; j < y + h; j++) {
+        for (int i = x; i < x + w; i++) {
+            dst[Tc_ImageIndex((u32)i, (u32)j, panel_tex.width,
+                              panel_tex.height)] = Tc_Ps1ToRgba5551(*pixels++);
+        }
+    }
+    FlushCache(dst, panel_tex.size);
+    lower_dirty = true;
+    return 0;
+}
+
+void Psyz_3dsGpuResumed(void) { lower_dirty = true; }
 
 int Psyz_VideoStats(PsyzVideoStats* stats) {
     if (!stats || !is_init) {
