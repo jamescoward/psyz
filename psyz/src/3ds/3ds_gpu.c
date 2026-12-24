@@ -47,7 +47,7 @@
 // linear memory left to the game after the page slots, and the fewest slots
 // the renderer runs with
 #define LINEAR_RESERVE (4 << 20)
-#define MIN_SLOTS 8
+#define MIN_PLACES 8
 
 // PS1 polygon packet flags
 #define SEMITRANSP 0x02
@@ -146,9 +146,8 @@ static C3D_Tex page_tex;
 // Rows and columns of pages in each texture: primitives with different pages
 // often go in the same draw call then. This is the largest texture there is.
 #define PAGES_ACROSS (TC_TEXTURE_SIZE / TC_PAGE_SIZE)
-#define SLOTS_PER_TEX (PAGES_ACROSS * PAGES_ACROSS)
-static C3D_Tex slot_tex[TC_SLOTS / SLOTS_PER_TEX];
-static int n_slots;
+static C3D_Tex place_tex[TC_PLACES / TC_PLACES_PER_TEXTURE];
+static int n_places;
 static u16* readback; // tiled copy of vram_tex, linear memory
 
 static u16* shadow; // PS1 VRAM as the CPU knows it
@@ -327,8 +326,8 @@ static void BeginFrame(void) {
     scissor_key[0] = -1;
 }
 
-// The blocks of each slot that were decoded since the GPU last had a frame.
-static u64 unflushed[TC_SLOTS];
+// The blocks of each place that were decoded since the GPU last had a frame.
+static u64 unflushed[TC_PLACES];
 static bool any_unflushed;
 
 // Before the GPU starts on the frame, or on the part of it so far.
@@ -340,11 +339,11 @@ static void FlushTextures(void) {
     const u64 t0 = svcGetSystemTick();
     // Only a row of a texture's tiles is contiguous. Pages side by side share
     // it: one call for the blocks of all of them, and what is between.
-    for (int slot = 0; slot < n_slots; slot += PAGES_ACROSS) {
+    for (int place = 0; place < n_places; place += PAGES_ACROSS) {
         for (int by = 0; by < TC_BLOCKS_PER_ROW; by++) {
             u64 row = 0;
             for (int i = 0; i < PAGES_ACROSS; i++) {
-                row |= (unflushed[slot + i] >> (by * TC_BLOCKS_PER_ROW) & 0xFF)
+                row |= (unflushed[place + i] >> (by * TC_BLOCKS_PER_ROW) & 0xFF)
                        << (i * TC_BLOCKS_PER_ROW);
             }
             if (!row) {
@@ -353,7 +352,7 @@ static void FlushTextures(void) {
             const int first = Tc_LowBit(row), last = Tc_HighBit(row);
             for (int y = 0; y < TC_BLOCK; y += 8) {
                 FlushCache(
-                    &tc.pixels[slot][Tc_PageTileAt(
+                    &tc.pixels[place][Tc_PageTileAt(
                         (u32)(first * TC_BLOCK), (u32)(by * TC_BLOCK + y))],
                     (u32)(last - first + 1) * TC_BLOCK * 8 * sizeof(u32));
             }
@@ -582,7 +581,7 @@ static C3D_Tex* TexOf(int tex) {
     case TEX_COPY:
         return &page_tex;
     default:
-        return &slot_tex[tex];
+        return &place_tex[tex];
     }
 }
 
@@ -906,23 +905,23 @@ static bool InitPlatform(void) {
     ok = readback && shadow;
     // as many page slots as linear memory allows, keeping some for the game
     // (NDSP buffers and the like)
-    uint32_t* pixels[TC_SLOTS];
+    uint32_t* pixels[TC_PLACES];
     const size_t texture_bytes =
         TC_TEXTURE_SIZE * TC_TEXTURE_SIZE * sizeof(u32);
-    while (ok && n_slots < TC_SLOTS &&
+    while (ok && n_places < TC_PLACES &&
            linearSpaceFree() >= texture_bytes + LINEAR_RESERVE &&
-           C3D_TexInit(&slot_tex[n_slots / SLOTS_PER_TEX], TC_TEXTURE_SIZE,
-                       TC_TEXTURE_SIZE, GPU_RGBA8)) {
-        uint32_t* data = slot_tex[n_slots / SLOTS_PER_TEX].data;
-        for (int i = 0; i < SLOTS_PER_TEX; i++) {
+           C3D_TexInit(&place_tex[n_places / TC_PLACES_PER_TEXTURE],
+                       TC_TEXTURE_SIZE, TC_TEXTURE_SIZE, GPU_RGBA8)) {
+        uint32_t* data = place_tex[n_places / TC_PLACES_PER_TEXTURE].data;
+        for (int i = 0; i < TC_PLACES_PER_TEXTURE; i++) {
             const u32 x = (u32)(i % PAGES_ACROSS * TC_PAGE_SIZE);
             const u32 y = (u32)(i / PAGES_ACROSS * TC_PAGE_SIZE);
-            pixels[n_slots++] =
+            pixels[n_places++] =
                 data + Tc_TileAt(x, y + TC_PAGE_SIZE - 8, TC_TEXTURE_SIZE,
                                  TC_TEXTURE_SIZE);
         }
     }
-    ok = ok && n_slots >= MIN_SLOTS;
+    ok = ok && n_places >= MIN_PLACES;
     if (ok) {
         top_rt = C3D_RenderTargetCreate(TOP_H, TOP_W, GPU_RB_RGBA8, -1);
         ok = top_rt != NULL;
@@ -939,7 +938,7 @@ static bool InitPlatform(void) {
             GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
             GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) |
             GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
-    Tc_Init(&tc, pixels, n_slots);
+    Tc_Init(&tc, pixels, n_places);
     InitDitherTexture();
     MakeVramProjection();
 
@@ -948,8 +947,8 @@ static bool InitPlatform(void) {
     // the shadow
     BeginFrame();
     C3D_RenderTargetClear(vram_rt, C3D_CLEAR_ALL, 0, 0);
-    INFOF("citro3d renderer: %d texture slots, %u KiB linear memory free",
-          n_slots, (unsigned)(linearSpaceFree() / 1024));
+    INFOF("citro3d renderer: %d texture pages, %u KiB linear memory free",
+          n_places, (unsigned)(linearSpaceFree() / 1024));
     stats_window_start = svcGetSystemTick();
     fs.vsync_tick = stats_window_start;
     return true;
@@ -971,10 +970,10 @@ void Psyz_3dsGpuShutdown(void) {
     if (rgb24_tex.data) {
         C3D_TexDelete(&rgb24_tex);
     }
-    for (int i = 0; i < n_slots / SLOTS_PER_TEX; i++) {
-        C3D_TexDelete(&slot_tex[i]);
+    for (int i = 0; i < n_places / TC_PLACES_PER_TEXTURE; i++) {
+        C3D_TexDelete(&place_tex[i]);
     }
-    n_slots = 0;
+    n_places = 0;
     linearFree(readback);
     linearFree(varena);
     free(shadow);
@@ -1035,7 +1034,7 @@ static int PrepareTexture(
     u64 written;
     slot = Tc_Refresh(&tc, slot, key, shadow, need, stale, &written);
     if (slot == TC_NO_SLOT) {
-        // every slot is sampled by this frame
+        // every place is sampled by this frame
         fs.forced_flushes++;
         SyncGpu();
         BeginFrame();
@@ -1046,7 +1045,7 @@ static int PrepareTexture(
             return TC_NO_SLOT;
         }
     }
-    unflushed[slot] |= written;
+    unflushed[tc.slots[slot].place] |= written;
     any_unflushed |= written != 0;
     fs.decode_ticks += svcGetSystemTick() - t0;
     *classes = Tc_Use(&tc, slot, need);
@@ -1433,9 +1432,10 @@ static int BeginPrim(Prim* m, DrawState passes[2]) {
         if (slot == TC_NO_SLOT || !classes) {
             return 0; // no classes: every texel is transparent
         }
-        s.tex = (s8)(slot / SLOTS_PER_TEX);
-        m->page_x = slot % PAGES_ACROSS * TC_PAGE_SIZE;
-        m->page_y = slot % SLOTS_PER_TEX / PAGES_ACROSS * TC_PAGE_SIZE;
+        const int place = tc.slots[slot].place;
+        s.tex = (s8)(place / TC_PLACES_PER_TEXTURE);
+        m->page_x = place % PAGES_ACROSS * TC_PAGE_SIZE;
+        m->page_y = place % TC_PLACES_PER_TEXTURE / PAGES_ACROSS * TC_PAGE_SIZE;
         if (!m->semi) {
             s.pass = PASS_OPAQUE;
         } else if (classes == TC_HAS_STP) {
