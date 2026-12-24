@@ -205,9 +205,13 @@ These are recorded as asked; each is documented where it is implemented.
    a slot. A frame that samples more pairs than there are slots misses on
    every lookup, and each miss needs a new GPU frame. With 24 slots,
    gpu_balls (32 CLUTs) ran at 8 fps; with 64 it does not miss.
-9. **One draw call per texture.** Four slots share a texture, and going to
-   another one ends the batch. Sprites that alternate between more CLUTs than
-   that cost a draw call each.
+9. **One draw call per texture and blending.** Sixteen slots share a texture.
+   Going to another texture or blending mode starts a second batch, and both
+   stay open while the primitives alternate, as those of a model do that draws
+   each face twice to fade or glow. A primitive only joins the first batch when
+   it covers no pixel of the second, by an exact test of the triangles, so the
+   picture is the one the PS1's order gives. Primitives that go round three
+   states or more cost a draw call each.
 10. **Not implemented:**
    * texture page flip bits (logged once);
    * horizontal grids other than 1:1;

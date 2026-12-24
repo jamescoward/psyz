@@ -771,6 +771,82 @@ ZTEST(gpu, blend_every_pair_of_values) {
     }
 }
 
+// Triangles that change the blending from one to the next, as a model does that
+// fades: a renderer may put those with the same blending together, but the
+// picture must be the one that drawing them in order gives. The left copy is
+// drawn at once, and the right one with a transfer after each primitive.
+ZTEST(gpu, alternating_blend_modes_keep_the_order) {
+    enum { SIZE = 96, FAN = 24, PRIMS = 240 };
+    static const unsigned char modes[] = {2, 1, 2, 1, 1, 0, 3};
+    static const signed char ring[8][2] = {
+        {40, 0},  {28, 28},   {0, 40},  {-28, 28},
+        {-40, 0}, {-28, -28}, {0, -40}, {28, -28}};
+    TEST_PRIMS(POLY_F3, tris, PRIMS * 2);
+    TEST_PRIMS(DR_MODE, tpages, PRIMS);
+    zimage frame;
+    unsigned seed;
+    int i, k, copy, wrong = 0, drawn = 0;
+
+    for (i = 0; i < PRIMS; i++) {
+        short xy[6];
+        // half of them come in pairs of the same shape
+        const int shape = i % 4 < 2 ? i & ~1 : i;
+        seed = (unsigned)shape * 7919u + 17u;
+        for (k = 0; k < 6; k++) {
+            seed = seed * 1103515245u + 12345u;
+            xy[k] = (short)((seed >> 16) % SIZE);
+        }
+        if (i < FAN * 2) { // neighbours that share edges
+            const signed char* a = ring[i / 2 % 8];
+            const signed char* b = ring[(i / 2 + 1) % 8];
+            xy[0] = xy[1] = 48;
+            xy[2] = (short)(48 + a[0]);
+            xy[3] = (short)(48 + a[1]);
+            xy[4] = (short)(48 + b[0]);
+            xy[5] = (short)(48 + b[1]);
+        }
+        SetDrawMode(
+            &tpages[i], 0, 0, getTPage(0, modes[i % LEN(modes)], 0, 0), NULL);
+        for (copy = 0; copy < 2; copy++) {
+            POLY_F3* tri = &tris[i * 2 + copy];
+            const short dx = (short)(copy * SIZE);
+            setPolyF3(tri);
+            setSemiTrans(tri, i % 11 != 10);
+            setXY3(
+                tri, xy[0] + dx, xy[1], xy[2] + dx, xy[3], xy[4] + dx, xy[5]);
+            setRGB0(tri, i * 37 & 0xF8, i * 11 & 0xF8, 64);
+        }
+    }
+    for (i = PRIMS - 1; i >= 0; i--) { // the last one added is drawn first
+        addPrim(cdb->ot, &tris[i * 2]);
+        addPrim(cdb->ot, &tpages[i]);
+    }
+    DrawOTag(cdb->ot);
+    DrawSync(0);
+    for (i = 0; i < PRIMS; i++) {
+        RECT rect = {SIZE, 0, 2, 1};
+        u_long pixels[1];
+        ClearOTag(cdb->ot, OTSIZE);
+        addPrim(cdb->ot, &tris[i * 2 + 1]);
+        addPrim(cdb->ot, &tpages[i]);
+        DrawOTag(cdb->ot);
+        DrawSync(0);
+        StoreImage(&rect, pixels);
+        DrawSync(0);
+    }
+    VSync(0);
+    PutDispEnv(&cdb->disp);
+    frame = zimage_frontbuffer();
+    for (i = 0; i < SIZE * SIZE; i++) {
+        const int left = FramePixel(&frame, i % SIZE, i / SIZE);
+        wrong += left != FramePixel(&frame, SIZE + i % SIZE, i / SIZE);
+        drawn += left != 0;
+    }
+    zimage_free(&frame);
+    zexpect_s32_eq(0, wrong);
+    zexpect_s32_gt(SIZE * SIZE / 2, drawn); // most of it was drawn on
+}
+
 ZTEST(gpu, draw_sprt_8bpp) {
     TIM_IMAGE tim;
     zassert_s32_eq(0, OpenTIM((u_long*)img_4bpp));

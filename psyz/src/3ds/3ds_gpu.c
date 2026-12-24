@@ -241,7 +241,7 @@ static void FlushCache(const void* p, u32 size) {
     }
 }
 
-static void FlushBatch(void) {
+static void DrawBatch(void) {
     int n = vused - batch_first;
     if (n > 0) {
         C3D_DrawArrays(GPU_TRIANGLES, batch_first, n);
@@ -250,6 +250,45 @@ static void FlushBatch(void) {
         fs.vertices += (u32)n;
     }
     batch_first = vused;
+}
+
+// A second batch, with another state, that waits while primitives still join
+// the open one. A model that fades or glows draws each face twice, with another
+// blending each time: one draw call for each face, or two for the whole model.
+// The PS1 draws in order, so a primitive only goes ahead of the waiting ones
+// when it covers none of their pixels.
+#define MAX_WAITING 32
+// After this many primitives in a row for the same batch the two states don't
+// alternate, and keeping both open is wasted time.
+#define MAX_IN_A_ROW 8
+typedef struct {
+    int x0, y0, x1, y1;
+} Box;
+static struct {
+    DrawState state;
+    int prims, vertices;
+    int in_a_row; // primitives since the last one for the other batch
+    bool to_open; // the last one joined the open batch
+    Box box[MAX_WAITING], all; // of each primitive, and around all of them
+    u8 count[MAX_WAITING];     // of its vertices: 3 or 6
+    Vtx vtx[MAX_WAITING * 6];
+} waiting;
+
+// Draws the open batch, and makes the waiting one the open one.
+static void OpenWaiting(void) {
+    const int n = waiting.vertices;
+    waiting.prims = waiting.vertices = 0;
+    DrawBatch();
+    ApplyState(&waiting.state);
+    memcpy(&varena[vused], waiting.vtx, (size_t)n * sizeof(Vtx));
+    vused += n;
+}
+
+static void FlushBatch(void) {
+    if (waiting.prims) {
+        OpenWaiting();
+    }
+    DrawBatch();
 }
 
 static void BindPipeline(void) {
@@ -351,7 +390,7 @@ static void SyncGpu(void) { EndFrame(); }
 // Room for n more vertices in this frame, else submit it and start another.
 static void Reserve(int n) {
     BeginFrame();
-    if (vused + n <= vcap && !cmdbuf_low) {
+    if (vused + waiting.vertices + n <= vcap && !cmdbuf_low) {
         return;
     }
     fs.forced_flushes++;
@@ -611,14 +650,39 @@ static void ApplyPageAlpha(int pass) {
     }
 }
 
-static void ApplyTexEnv(const DrawState* s) {
+// What the texture combiners are set up for: all that ApplyTexEnv looks at.
+enum {
+    ENV_UNTEXTURED = 1,
+    ENV_RAW = 2,
+    ENV_DITHER = 4,
+    ENV_SET_MASK = 8,
+    ENV_CUT = 16,
+    ENV_QUARTER = 32,
+    ENV_PAGE = 64,
+    ENV_PAGE_STP = 128,
+};
+
+static unsigned EnvOf(const DrawState* s) {
+    unsigned env = 0;
+    env |= s->tex == TEX_NONE ? ENV_UNTEXTURED : s->raw ? ENV_RAW : 0;
+    env |= s->dither ? ENV_DITHER : 0;
+    env |= s->set_mask ? ENV_SET_MASK : 0;
+    env |= s->blend != BLEND_NONE ? ENV_CUT : 0;
+    env |= s->blend == BLEND_QUARTER ? ENV_QUARTER : 0;
+    if (s->tex == TEX_PAGE) {
+        env |= ENV_PAGE | (s->pass == PASS_STP ? ENV_PAGE_STP : 0);
+    }
+    return env;
+}
+
+static void ApplyTexEnv(unsigned want) {
     int stage = 0;
     C3D_TexEnv* env = C3D_GetTexEnv(stage++);
     C3D_TexEnvInit(env);
-    if (s->tex == TEX_NONE) {
+    if (want & ENV_UNTEXTURED) {
         C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, 0, 0);
         C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
-    } else if (s->raw) {
+    } else if (want & ENV_RAW) {
         C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, 0, 0);
         C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
     } else {
@@ -631,7 +695,7 @@ static void ApplyTexEnv(const DrawState* s) {
     }
     // what the stages after the dither take off its bias
     int bias = 0;
-    if (s->dither) {
+    if (want & ENV_DITHER) {
         env = C3D_GetTexEnv(stage++);
         C3D_TexEnvInit(env);
         C3D_TexEnvSrc(env, C3D_RGB, GPU_PREVIOUS, GPU_TEXTURE1, 0);
@@ -645,8 +709,8 @@ static void ApplyTexEnv(const DrawState* s) {
     // low bits of the widened destination, one step too bright for each layer.
     // (x - 4) * 32 / 255 rounds to x / 8 cut down, and (x - 16) * 8 / 255 to
     // x / 32, for every x. Writing to the target cuts an opaque colour.
-    const bool cut = s->blend != BLEND_NONE;
-    const bool quarter = s->blend == BLEND_QUARTER;
+    const bool cut = (want & ENV_CUT) != 0;
+    const bool quarter = (want & ENV_QUARTER) != 0;
     bias += quarter ? 16 : cut ? 4 : 0;
     if (bias) {
         env = C3D_GetTexEnv(stage++);
@@ -672,7 +736,7 @@ static void ApplyTexEnv(const DrawState* s) {
         C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
         C3D_TexEnvScale(env, C3D_RGB, GPU_TEVSCALE_2);
     }
-    if (s->set_mask) {
+    if (want & ENV_SET_MASK) {
         env = C3D_GetTexEnv(stage++);
         C3D_TexEnvInit(env);
         C3D_TexEnvSrc(env, C3D_RGB, GPU_PREVIOUS, 0, 0);
@@ -684,12 +748,13 @@ static void ApplyTexEnv(const DrawState* s) {
     while (stage < 6) {
         C3D_TexEnvInit(C3D_GetTexEnv(stage++)); // pass the previous through
     }
-    if (s->tex == TEX_PAGE) {
-        ApplyPageAlpha(s->pass);
+    if (want & ENV_PAGE) {
+        ApplyPageAlpha(want & ENV_PAGE_STP ? PASS_STP : PASS_NOSTP);
     }
 }
 
-static u16 uv_size[2]; // the texture size the shader's uvscale is for
+static u16 uv_size[2];   // the texture size the shader's uvscale is for
+static unsigned cur_env; // what the combiners are set up for
 
 static void ApplyState(const DrawState* s) {
     if (state_valid && SameState(s, &cur_state)) {
@@ -719,10 +784,14 @@ static void ApplyState(const DrawState* s) {
     const bool page_changed =
         old && (old->tex == TEX_PAGE || s->tex == TEX_PAGE) &&
         (old->tex != s->tex || old->pass != s->pass);
-    if (!old || old->raw != s->raw || old->dither != s->dither ||
-        old->set_mask != s->set_mask || old->blend != s->blend ||
-        (old->tex == TEX_NONE) != (s->tex == TEX_NONE) || page_changed) {
-        ApplyTexEnv(s);
+    // Setting the combiners up takes most of the time of a change, and models
+    // that glow or fade change the blending for every face. Adding and
+    // subtracting use the same set-up. So can an opaque colour: cutting it to 5
+    // bits is what the render target does with it anyway.
+    const unsigned env = EnvOf(s);
+    if (!old || (env != cur_env && (env | ENV_CUT) != cur_env)) {
+        ApplyTexEnv(env);
+        cur_env = env;
     }
     if (!old || old->blend != s->blend || old->check_mask != s->check_mask ||
         page_changed) {
@@ -1353,16 +1422,143 @@ static int BeginPrim(Prim* m, DrawState passes[2]) {
     return n;
 }
 
-// Draws the count vertices already written at varena[vused] in every pass.
-static void EndPrim(const DrawState* passes, int n, int count) {
-    // changing the state draws what came before: not these vertices
-    ApplyState(&passes[0]);
+// Whether an edge of triangle a has all of b on its other side, or on the edge
+// itself: then no pixel is in both. The GPU gives a pixel whose centre an edge
+// passes through to one side of it only.
+static bool EdgeSeparates(const Vtx* a, const Vtx* b) {
+    for (int i = 0; i < 3; i++) {
+        const Vtx *p = &a[i], *q = &a[(i + 1) % 3], *in = &a[(i + 2) % 3];
+        const s64 dx = q->x - p->x, dy = q->y - p->y;
+#define SIDE(v) (dx * ((v)->y - p->y) - dy * ((v)->x - p->x))
+        const s64 inside = SIDE(in);
+        if (inside == 0) {
+            return true; // a line: it has no pixels
+        }
+        if (inside > 0
+                ? SIDE(&b[0]) <= 0 && SIDE(&b[1]) <= 0 && SIDE(&b[2]) <= 0
+                : SIDE(&b[0]) >= 0 && SIDE(&b[1]) >= 0 && SIDE(&b[2]) >= 0) {
+            return true;
+        }
+#undef SIDE
+    }
+    return false;
+}
+
+static inline bool Apart(const Box* a, const Box* b) {
+    return a->x1 <= b->x0 || b->x1 <= a->x0 || a->y1 <= b->y0 || b->y1 <= a->y0;
+}
+
+static Box BoxOf(const Vtx* v, int count) {
+    Box b = {v[0].x, v[0].y, v[0].x, v[0].y};
+    for (int i = 1; i < count; i++) {
+        b.x0 = MIN(b.x0, v[i].x);
+        b.y0 = MIN(b.y0, v[i].y);
+        b.x1 = MAX(b.x1, v[i].x);
+        b.y1 = MAX(b.y1, v[i].y);
+    }
+    return b;
+}
+
+// Whether the primitive may cover pixels of a waiting one.
+static bool OverWaiting(const Vtx* v, int count) {
+    const Box box = BoxOf(v, count);
+    const Vtx* w = waiting.vtx;
+    if (Apart(&box, &waiting.all)) {
+        return false;
+    }
+    for (int i = 0; i < waiting.prims; w += waiting.count[i++]) {
+        if (Apart(&box, &waiting.box[i])) {
+            continue;
+        }
+        for (int j = 0; j < waiting.count[i]; j += 3) {
+            for (int k = 0; k < count; k += 3) {
+                if (!EdgeSeparates(&v[k], &w[j]) &&
+                    !EdgeSeparates(&w[j], &v[k])) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static void AddWaiting(const Vtx* v, int count) {
+    const Box box = BoxOf(v, count);
+    Box* all = &waiting.all;
+    if (!waiting.prims) {
+        *all = box;
+    }
+    all->x0 = MIN(all->x0, box.x0);
+    all->y0 = MIN(all->y0, box.y0);
+    all->x1 = MAX(all->x1, box.x1);
+    all->y1 = MAX(all->y1, box.y1);
+    waiting.box[waiting.prims] = box;
+    waiting.count[waiting.prims++] = (u8)count;
+    memcpy(&waiting.vtx[waiting.vertices], v, (size_t)count * sizeof(Vtx));
+    waiting.vertices += count;
+}
+
+static void AddOpen(const Vtx* v, int count) {
+    memcpy(&varena[vused], v, (size_t)count * sizeof(Vtx));
     vused += count;
-    if (n == 2) {
-        ApplyState(&passes[1]);
-        memcpy(&varena[vused], &varena[vused - count],
-               (size_t)count * sizeof(Vtx));
+}
+
+// Whether a primitive for the open batch, or the waiting one, is one too many
+// in a row.
+static bool TooManyInARow(bool to_open) {
+    waiting.in_a_row = waiting.to_open == to_open ? waiting.in_a_row + 1 : 1;
+    waiting.to_open = to_open;
+    return waiting.in_a_row > MAX_IN_A_ROW;
+}
+
+// Adds a primitive's triangles to the open batch or to the waiting one.
+static void AddPrimitive(const DrawState* s, const Vtx* v, int count) {
+    if (!waiting.prims) {
+        if (vused == batch_first) {
+            ApplyState(s);
+        } else if (!SameState(s, &cur_state)) {
+            waiting.state = *s;
+            waiting.in_a_row = 1;
+            waiting.to_open = false;
+            AddWaiting(v, count);
+            return;
+        }
+        AddOpen(v, count);
+        return;
+    }
+    if (SameState(s, &cur_state)) {
+        if (!TooManyInARow(true) && !OverWaiting(v, count)) {
+            AddOpen(v, count);
+            return;
+        }
+    } else if (SameState(s, &waiting.state)) {
+        if (!TooManyInARow(false) && waiting.prims < MAX_WAITING) {
+            AddWaiting(v, count);
+            return;
+        }
+    }
+    OpenWaiting();
+    AddPrimitive(s, v, count);
+}
+
+static __attribute__((noinline)) void AddPasses(
+    const DrawState* passes, int n, int count) {
+    // what was added before may need their place
+    Vtx v[6];
+    memcpy(v, &varena[vused], (size_t)count * sizeof(Vtx));
+    for (int i = 0; i < n; i++) {
+        AddPrimitive(&passes[i], v, count);
+    }
+}
+
+// Draws the count vertices already written at varena[vused] in every pass.
+static inline void EndPrim(const DrawState* passes, int n, int count) {
+    // nearly all of them go on with the open batch
+    if (n == 1 && !waiting.prims && vused > batch_first &&
+        SameState(&passes[0], &cur_state)) {
         vused += count;
+    } else {
+        AddPasses(passes, n, count);
     }
 }
 
