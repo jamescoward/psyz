@@ -311,10 +311,12 @@ void Tc_BlendRect(
     }
 }
 
-void Tc_Init(TcCache* c, uint32_t* const pixels[TC_SLOTS], int n_slots) {
+void Tc_Init(TcCache* c, uint32_t* const pixels[TC_PLACES], int n_places) {
     memset(c, 0, sizeof(*c));
-    c->n_slots = n_slots < 1 ? 1 : n_slots > TC_SLOTS ? TC_SLOTS : n_slots;
-    for (int i = 0; i < c->n_slots; i++) {
+    c->n_places = n_places < 1           ? 1
+                  : n_places > TC_PLACES ? TC_PLACES
+                                         : n_places;
+    for (int i = 0; i < c->n_places; i++) {
         c->pixels[i] = pixels[i];
     }
     c->frame = 1;
@@ -441,7 +443,7 @@ void Tc_BeginFrame(TcCache* c, uint32_t frame) {
         return;
     }
     memset(c->source, 0, sizeof(c->source));
-    for (int i = 0; i < c->n_slots; i++) {
+    for (int i = 0; i < TC_SLOTS; i++) {
         TcEntry* e = &c->slots[i];
         if (e->valid && frame - e->last_frame > TC_TRIM_FRAMES) {
             e->valid = false;
@@ -463,7 +465,7 @@ static bool Holds(const TcEntry* e, const TcKey* key, bool kept) {
 
 static unsigned MemoIndex(const TcKey* k) {
     const unsigned h = k->page * 31u + k->depth * 7u + k->clut * 131u + k->twin;
-    return (h ^ (h >> 7)) % TC_SLOTS;
+    return (h ^ (h >> 7)) % 256;
 }
 
 int Tc_Find(TcCache* c, const TcKey* key) {
@@ -471,7 +473,7 @@ int Tc_Find(TcCache* c, const TcKey* key) {
     if (Holds(&c->slots[*memo], key, false)) {
         return *memo;
     }
-    for (int i = 0; i < c->n_slots; i++) {
+    for (int i = 0; i < TC_SLOTS; i++) {
         if (Holds(&c->slots[i], key, false)) {
             *memo = (uint8_t)i;
             return i;
@@ -503,11 +505,18 @@ uint64_t Tc_Stale(TcCache* c, int slot, const TcKey* key, uint64_t need) {
     return need & ~e->current;
 }
 
+static void NewEntry(TcEntry* e, const TcKey* key) {
+    memset(e, 0, sizeof(*e));
+    e->key = *key;
+    e->valid = true;
+    e->place = TC_NO_PLACE;
+}
+
 // A slot for a new key: a free one, else the least recently used one, but none
-// that a draw of this frame samples.
+// that a draw of this frame samples. It has no place yet.
 static int TakeSlot(TcCache* c, const TcKey* key) {
     int pick = TC_NO_SLOT;
-    for (int i = 0; i < c->n_slots; i++) {
+    for (int i = 0; i < TC_SLOTS; i++) {
         const TcEntry* e = &c->slots[i];
         if (e->last_frame == c->frame && e->last_used) {
             continue;
@@ -521,9 +530,7 @@ static int TakeSlot(TcCache* c, const TcKey* key) {
     if (pick != TC_NO_SLOT) {
         TcEntry* e = &c->slots[pick];
         c->stats.evictions += e->valid;
-        memset(e, 0, sizeof(*e));
-        e->key = *key;
-        e->valid = true;
+        NewEntry(e, key);
         c->memo[MemoIndex(key)] = (uint8_t)pick;
     }
     return pick;
@@ -535,7 +542,7 @@ static int TakeSlot(TcCache* c, const TcKey* key) {
 // take.
 static int ChangeClut(TcCache* c, int slot, const TcKey* key, uint32_t hash) {
     int oldest = TC_NO_SLOT, kept = 0, to = TC_NO_SLOT;
-    for (int i = 0; i < c->n_slots && to == TC_NO_SLOT; i++) {
+    for (int i = 0; i < TC_SLOTS && to == TC_NO_SLOT; i++) {
         const TcEntry* e = &c->slots[i];
         if (Holds(e, key, true)) {
             if (e->clut_hash == hash) {
@@ -551,9 +558,7 @@ static int ChangeClut(TcCache* c, int slot, const TcKey* key, uint32_t hash) {
     if (to == TC_NO_SLOT) {
         if (kept >= TC_KEPT_CLUTS && oldest != TC_NO_SLOT) {
             to = oldest;
-            memset(&c->slots[to], 0, sizeof(c->slots[to]));
-            c->slots[to].key = *key;
-            c->slots[to].valid = true;
+            NewEntry(&c->slots[to], key);
         } else if ((to = TakeSlot(c, key)) == TC_NO_SLOT || to == slot) {
             return slot;
         }
@@ -564,6 +569,115 @@ static int ChangeClut(TcCache* c, int slot, const TcKey* key, uint32_t hash) {
     c->slots[to].clut_hash = hash;
     c->memo[MemoIndex(key)] = (uint8_t)to;
     return to;
+}
+
+// How a place's blocks are in use by other slots.
+enum {
+    USE_NONE,
+    USE_OLD,    // nothing has sampled them for TC_OLD_FRAMES
+    USE_RECENT, // no draw of this frame samples them
+    USE_NOW,    // one does: they have to stay
+};
+typedef struct {
+    uint8_t use[TC_PLACES];
+    uint32_t last_used[TC_PLACES]; // the newest of those slots' clocks
+} Places;
+
+// What the given blocks are used for in every place. Of the slot self only what
+// draws of this frame sample counts: it gives up the rest.
+static void LookAtPlaces(
+    const TcCache* c, int self, uint64_t blocks, Places* p) {
+    memset(p, 0, sizeof(*p));
+    for (int i = 0; i < TC_SLOTS; i++) {
+        const TcEntry* e = &c->slots[i];
+        const uint64_t now = e->last_frame == c->frame ? e->sampled : 0;
+        const uint64_t held = now | (e->valid && i != self ? e->decoded : 0);
+        if (!(held & blocks) || e->place == TC_NO_PLACE) {
+            continue;
+        }
+        const uint8_t use =
+            now & blocks ? USE_NOW
+            : c->frame - e->last_frame > TC_OLD_FRAMES
+                ? USE_OLD
+                : USE_RECENT;
+        if (use > p->use[e->place]) {
+            p->use[e->place] = use;
+        }
+        if (e->last_used > p->last_used[e->place]) {
+            p->last_used[e->place] = e->last_used;
+        }
+    }
+}
+
+// The best place for the given blocks: in the first texture that has them free,
+// or old. Without any, where they were used the longest time ago.
+static int PickPlace(const TcCache* c, const Places* p) {
+    int pick = TC_NO_PLACE, pick_old = TC_NO_PLACE, pick_recent = TC_NO_PLACE;
+    for (int i = 0; i < c->n_places; i++) {
+        if (i % TC_PLACES_PER_TEXTURE == 0 && pick_old != TC_NO_PLACE) {
+            break;
+        }
+        if (p->use[i] == USE_NONE) {
+            pick = i;
+            break;
+        }
+        if (p->use[i] == USE_OLD) {
+            if (pick_old == TC_NO_PLACE ||
+                p->last_used[i] < p->last_used[pick_old]) {
+                pick_old = i;
+            }
+        } else if (p->use[i] == USE_RECENT) {
+            if (pick_recent == TC_NO_PLACE ||
+                p->last_used[i] < p->last_used[pick_recent]) {
+                pick_recent = i;
+            }
+        }
+    }
+    return pick != TC_NO_PLACE       ? pick
+           : pick_old != TC_NO_PLACE ? pick_old
+                                     : pick_recent;
+}
+
+// A place for the slot, which has to write the blocks in change and wants those
+// in need: the one it has when it can stay there, or TC_NO_PLACE.
+static int FindPlace(
+    const TcCache* c, int slot, uint64_t need, uint64_t change) {
+    const TcEntry* e = &c->slots[slot];
+    Places places;
+    bool may_stay = false;
+    if (e->place != TC_NO_PLACE) {
+        LookAtPlaces(c, slot, change, &places);
+        if (places.use[e->place] <= USE_OLD) {
+            return e->place;
+        }
+        may_stay = places.use[e->place] == USE_RECENT;
+        // with all it has, so that it doesn't move for each block it needs
+        LookAtPlaces(c, slot, need | e->decoded, &places);
+        const int whole = PickPlace(c, &places);
+        if (whole != TC_NO_PLACE && places.use[whole] <= USE_OLD) {
+            return whole;
+        }
+    }
+    LookAtPlaces(c, slot, need, &places);
+    const int place = PickPlace(c, &places);
+    return may_stay && (place == TC_NO_PLACE || places.use[place] == USE_RECENT)
+               ? e->place
+               : place;
+}
+
+// The other slots lose these blocks of the place.
+static void ClearBlocks(TcCache* c, int slot, int place, uint64_t blocks) {
+    for (int i = 0; i < TC_SLOTS; i++) {
+        TcEntry* e = &c->slots[i];
+        if (i == slot || !e->valid || e->place != place ||
+            !(e->decoded & blocks)) {
+            continue;
+        }
+        e->decoded &= ~blocks;
+        e->current &= ~blocks;
+        e->valid = e->decoded != 0;
+        c->stats.evictions++;
+    }
 }
 
 int Tc_Refresh(TcCache* c, int slot, const TcKey* key, const uint16_t* vram,
@@ -614,26 +728,37 @@ int Tc_Refresh(TcCache* c, int slot, const TcKey* key, const uint16_t* vram,
             change |= bit;
         }
     }
-    if (e->last_frame == c->frame && (e->sampled & change)) {
-        // draws of this frame still sample the old texels: leave them alone
-        const int moved = TakeSlot(c, key);
-        if (moved == TC_NO_SLOT) {
+    if (change) {
+        const int place = FindPlace(c, slot, need, change);
+        if (place == TC_NO_PLACE) {
+            e->valid = e->decoded != 0;
             return TC_NO_SLOT;
         }
-        TcEntry* to = &c->slots[moved];
-        to->clut_hash = e->clut_hash;
-        to->clut_version = e->clut_version;
-        for (uint64_t left = need & ~change; left; left &= left - 1) {
-            const int b = Tc_LowBit(left);
-            hash[b] = e->hash[b];
+        if (place != e->place) {
+            for (uint64_t left = need & ~change; left; left &= left - 1) {
+                const int b = Tc_LowBit(left);
+                hash[b] = e->hash[b];
+            }
+            if (e->last_frame == c->frame) {
+                // draws of this frame still sample the old texels: leave them
+                // alone
+                const int moved = TakeSlot(c, key);
+                if (moved == TC_NO_SLOT) {
+                    return TC_NO_SLOT;
+                }
+                TcEntry* to = &c->slots[moved];
+                to->clut_hash = e->clut_hash;
+                to->clut_version = e->clut_version;
+                e->valid = false;
+                e = to;
+                slot = moved;
+            }
+            c->stats.moves += e->decoded != 0;
+            e->decoded = e->current = 0;
+            e->place = (int8_t)place;
+            change = need;
         }
-        e->valid = false;
-        e = to;
-        slot = moved;
-        change = need;
-        c->stats.moves++;
-    }
-    if (change) {
+        ClearBlocks(c, slot, place, change);
         MarkSources(c, key, change);
         if (key->depth < 2) {
             ExpandClut(vram, key, clut);
@@ -643,7 +768,7 @@ int Tc_Refresh(TcCache* c, int slot, const TcKey* key, const uint16_t* vram,
         const int b = Tc_LowBit(left);
         e->classes[b] = (uint8_t)DecodeBlock(
             vram, key, clut, b % TC_BLOCKS_PER_ROW, b / TC_BLOCKS_PER_ROW,
-            c->pixels[slot]);
+            c->pixels[e->place]);
         e->hash[b] = hash[b];
         e->version[b] = c->version;
         c->stats.blocks_decoded++;

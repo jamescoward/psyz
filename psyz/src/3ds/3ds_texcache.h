@@ -204,10 +204,22 @@ void Tc_BlendRect(uint16_t* vram, const TcRect* rect, uint16_t color, int mode);
 
 // ===== cache =====
 
-// At most this many cached pages; Tc_Init takes how many there really are.
-// More distinct page and CLUT pairs than slots in one frame thrash the cache:
-// every miss then needs a new GPU frame.
-#define TC_SLOTS 64
+// A slot holds what is known of one page with one CLUT, and a place is room for
+// one decoded page in a texture. Slots share a place when they use different
+// blocks of it, each at its own texture coordinates: a game that keeps many
+// small textures with a CLUT each in a page needs one place for all of them.
+// Tc_Init takes how many places there really are, up to TC_PLACES. When a frame
+// samples more than fits, every miss needs a new GPU frame.
+#define TC_SLOTS 192
+#define TC_PLACES 64
+#define TC_NO_PLACE (-1)
+// Places in one texture. Primitives whose texels are in the same texture can go
+// in the same draw call, so the first textures are filled first.
+#define TC_PLACES_PER_TEXTURE                                                  \
+    ((TC_TEXTURE_SIZE / TC_PAGE_SIZE) * (TC_TEXTURE_SIZE / TC_PAGE_SIZE))
+// Texels that no draw has sampled for this many frames give way before another
+// texture is begun.
+#define TC_OLD_FRAMES 30
 
 #define TC_BLOCKS (TC_BLOCKS_PER_ROW * TC_BLOCKS_PER_ROW)
 
@@ -215,7 +227,8 @@ void Tc_BlendRect(uint16_t* vram, const TcRect* rect, uint16_t color, int mode);
 typedef struct {
     TcKey key;
     bool valid;
-    bool kept; // it has an earlier CLUT of a key that another slot now holds
+    bool kept;    // it has an earlier CLUT of a key that another slot now holds
+    int8_t place; // where its blocks are, or TC_NO_PLACE
     uint64_t decoded;         // blocks that hold texels
     uint64_t current;         // those that match VRAM as of current_version
     uint32_t current_version; // VRAM version
@@ -238,27 +251,27 @@ typedef struct {
 
 typedef struct {
     TcEntry slots[TC_SLOTS];
-    int n_slots;                // slots in use, up to TC_SLOTS
-    uint32_t* pixels[TC_SLOTS]; // where each slot's page starts
+    int n_places;                // places in use, up to TC_PLACES
+    uint32_t* pixels[TC_PLACES]; // where each place starts
     uint32_t block_version[TC_VBLOCKS];
     uint32_t version; // bumped by every VRAM write into a source
     // One bit for each 16x16 block of VRAM that cached texels were decoded
     // from. Writes anywhere else, as into a framebuffer, change nothing here.
     uint64_t source[TC_VBLOCKS_Y];
     uint32_t clock;
-    uint32_t frame; // GPU frame being built: its draws are not executed yet
-    uint8_t memo[TC_SLOTS]; // slot each key was last found in, by key hash
+    uint32_t frame;    // GPU frame being built: its draws are not executed yet
+    uint8_t memo[256]; // slot each key was last found in, by key hash
     struct {
         // lookups of a page that had all its blocks, and that did not; blocks
-        // decoded; blocks written to but found unchanged; pages moved because
-        // the frame still samples the old texels; pages thrown out
+        // decoded; blocks written to but found unchanged; pages moved to
+        // another place; pages that lost blocks to another
         uint32_t hits, misses, blocks_decoded, unchanged, moves, evictions;
     } stats;
 } TcCache;
 
-// pixels[i] is where the page of each of the first n_slots slots (1 to
-// TC_SLOTS) starts in its texture.
-void Tc_Init(TcCache* c, uint32_t* const pixels[TC_SLOTS], int n_slots);
+// pixels[i] is where each of the first n_places places (1 to TC_PLACES) starts
+// in its texture.
+void Tc_Init(TcCache* c, uint32_t* const pixels[TC_PLACES], int n_places);
 
 // Records a VRAM write: every block decoded from the rectangle is checked
 // before its next use, and decoded again if what it was decoded from changed.
@@ -287,7 +300,7 @@ uint64_t Tc_Stale(TcCache* c, int slot, const TcKey* key, uint64_t need);
 // gave. Returns the slot that has all the blocks in need, which is another one
 // when draws of the current frame still sample texels that had to change or
 // when the CLUT did, or
-// TC_NO_SLOT when the frame samples every slot: the caller must submit the
+// TC_NO_SLOT when the frame samples every place: the caller must submit the
 // frame and wait for the GPU, then call Tc_BeginFrame and retry from Tc_Find.
 // *written gets the blocks whose texels were written: the caller flushes the
 // data cache.
