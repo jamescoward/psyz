@@ -522,6 +522,64 @@ static void SetMaskBits(DR_STP* p, int bits) {
     p->code[1] = 0;
 }
 
+static void DrawOver(TILE* tile, int x, int y, int w, int h, u_long bgr) {
+    setTile(tile);
+    setXY0(tile, x, y);
+    setWH(tile, w, h);
+    setRGB0(tile, bgr & 0xFF, bgr >> 8 & 0xFF, bgr >> 16 & 0xFF);
+    ClearOTag(cdb->ot, OTSIZE);
+    addPrim(cdb->ot, tile);
+    DrawOTag(cdb->ot);
+    DrawSync(0);
+}
+
+// A CLUT on the line below a picture, as many games have it, stays what it is
+// when the picture is drawn, and changes when something is drawn over it.
+ZTEST(gpu, clut_right_below_a_picture) {
+    static const u_short colors[16] = {0, 0x03E0};
+    static u_short texels[4 * 16];
+    RECT clut_rect = {512, 216, 16, 1}, page_rect = {640, 0, 4, 16};
+    TEST_PRIMS(TILE, tile, 1);
+    TEST_PRIMS(SPRT, sprt, 1);
+    DR_MODE* mode = &cdb->drmode[0];
+    DRAWENV env;
+    int i;
+
+    if (!ztest_is_target("ps1;3ds") && Psyz_VideoSetSoftwareRenderer(1)) {
+        zskip("PixelAt needs the software renderer");
+    }
+    for (i = 0; i < LEN(texels); i++) {
+        texels[i] = 0x1111;
+    }
+    LoadImage(&clut_rect, (u_long*)colors);
+    LoadImage(&page_rect, (u_long*)texels);
+    DrawSync(0);
+    SetDefDrawEnv(&env, 0, 0, 1024, 512);
+    env.dtd = 0;
+    PutDrawEnv(&env);
+    SetDrawMode(mode, 0, 0, getTPage(0, 0, 640, 0), NULL);
+    for (i = 0; i < 6; i++) {
+        const int x = 32 + i * 32;
+        // the picture's last lines, and in the fourth step the CLUT
+        DrawOver(tile, 384, 200, 384, 16, i & 1 ? 0x0000F8 : 0xF8F8F8);
+        if (i == 3) {
+            DrawOver(tile, 512, 216, 16, 1, 0xF80000);
+        }
+        setSprt(sprt);
+        setRGB0(sprt, 0x80, 0x80, 0x80);
+        setXY0(sprt, x, 64);
+        setWH(sprt, 16, 16);
+        setUV0(sprt, 0, 0);
+        sprt->clut = getClut(512, 216);
+        DrawList(mode, sprt, NULL);
+        zexpect_u16_eq(i < 3 ? 0x03E0 : 0x7C00, PixelAt(x + 8, 72));
+    }
+    zexpect_u16_eq(0x001F, PixelAt(520, 215));
+    if (!ztest_is_target("ps1;3ds")) {
+        Psyz_VideoSetSoftwareRenderer(0);
+    }
+}
+
 // A 15-bit page that was drawn: 16 pixels each of red, green with the STP bit,
 // and nothing, sampled onto blue. Then all of it again with the mask bit
 // forced.
