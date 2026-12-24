@@ -156,6 +156,10 @@ static u16* shadow; // PS1 VRAM as the CPU knows it
 // was drawn and then written in part: the pixel rows in cpu_rows are the
 // shadow's, and the rest the render target's.
 static u64 gpu_ahead[TC_VBLOCKS_Y]; // drawn since the shadow last had it
+// The pixel rows that were drawn in any of a row's blocks in gpu_ahead: the
+// shadow still has the others. A CLUT often lies right below a framebuffer
+// whose height is no multiple of 16.
+static u16 gpu_rows[TC_VBLOCKS_Y];
 static u64 cpu_ahead[TC_VBLOCKS_Y]; // written since the render target had it
 static u16 cpu_rows[TC_VBLOCKS_Y][TC_VBLOCKS_X];
 static u64 page_ready[TC_VBLOCKS_Y]; // page_tex has the render target's block
@@ -406,6 +410,19 @@ static inline u64 BlockColumns(int x0, int x1) {
     return (~(u64)0 >> (TC_VBLOCKS_X - 1 - (bx1 - bx0))) << bx0;
 }
 
+// Bits of the pixel rows y0 to y1 (inclusive) that are in this row of blocks.
+static inline unsigned PixelRows(int by, int y0, int y1) {
+    const int first = MAX(y0 - by * TC_VBLOCK, 0);
+    const int last = MIN(y1 - by * TC_VBLOCK, TC_VBLOCK - 1);
+    return (0xFFFFu << first) & (0xFFFFu >> (TC_VBLOCK - 1 - last));
+}
+
+// Whether the shadow is behind the GPU in these columns of blocks between pixel
+// rows y0 and y1 (inclusive), as far as they are in this row of blocks.
+static inline bool IsDrawn(int by, u64 columns, int y0, int y1) {
+    return (gpu_ahead[by] & columns) && (gpu_rows[by] & PixelRows(by, y0, y1));
+}
+
 // Copies a block of the readback to the shadow, but for the given rows.
 static void UntileBlock(int bx, int by, unsigned kept_rows) {
     u16 kept[TC_VBLOCK][TC_VBLOCK];
@@ -446,10 +463,10 @@ static void Readback(int x, int y, int w, int h) {
     }
     const u64 columns = BlockColumns(x, x1);
     int by0 = y / TC_VBLOCK, by1 = y1 / TC_VBLOCK;
-    while (by0 <= by1 && !(gpu_ahead[by0] & columns)) {
+    while (by0 <= by1 && !IsDrawn(by0, columns, y, y1)) {
         by0++;
     }
-    while (by1 >= by0 && !(gpu_ahead[by1] & columns)) {
+    while (by1 >= by0 && !IsDrawn(by1, columns, y, y1)) {
         by1--;
     }
     if (by0 > by1) {
@@ -493,7 +510,7 @@ static bool RectDirty(int x, int y, int w, int h) {
     }
     const u64 columns = BlockColumns(x, x1);
     for (int by = y / TC_VBLOCK; by <= y1 / TC_VBLOCK; by++) {
-        if (gpu_ahead[by] & columns) {
+        if (IsDrawn(by, columns, y, y1)) {
             return true;
         }
     }
@@ -512,12 +529,15 @@ static bool ClipToArea(int* x0, int* y0, int* x1, int* y1) {
 // The GPU is about to change pixels in the blocks of [x0, x1] x [y0, y1]
 // (inclusive, inside VRAM).
 static void NoteGpuBlocks(int x0, int y0, int x1, int y1) {
-    // a block the GPU already had ahead had its version bumped when it got
-    // there, and nothing decoded it since: no need to bump it again
+    // pixel rows the GPU already had ahead had their version bumped when they
+    // got there, and nothing decoded them since: no need to bump it again
     const u64 columns = BlockColumns(x0, x1);
     u64 fresh = 0;
     for (int by = y0 / TC_VBLOCK; by <= y1 / TC_VBLOCK; by++) {
-        fresh |= columns & ~gpu_ahead[by];
+        const unsigned before = gpu_ahead[by] ? gpu_rows[by] : 0;
+        const unsigned rows = PixelRows(by, y0, y1);
+        fresh |= rows & ~before ? columns : columns & ~gpu_ahead[by];
+        gpu_rows[by] = (u16)(before | rows);
         gpu_ahead[by] |= columns;
         page_ready[by] &= ~columns;
     }
