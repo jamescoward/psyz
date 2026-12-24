@@ -818,16 +818,21 @@ ZTEST(gpu, alternating_blend_modes_keep_the_order) {
             setRGB0(tri, i * 37 & 0xF8, i * 11 & 0xF8, 64);
         }
     }
-    for (copy = 0; copy < 2; copy++) {
-        for (i = 0; i < PRIMS; i++) {
-            DrawPrim(&tpages[i]);
-            DrawPrim(&tris[i * 2 + copy]);
-            if (copy) {
-                RECT pixel = {SIZE, 0, 2, 1};
-                StoreImage(&pixel, (u_long*)right);
-                DrawSync(0);
-            }
-        }
+    for (i = PRIMS - 1; i >= 0; i--) { // the last one added is drawn first
+        addPrim(cdb->ot, &tris[i * 2]);
+        addPrim(cdb->ot, &tpages[i]);
+    }
+    DrawOTag(cdb->ot);
+    DrawSync(0);
+    for (i = 0; i < PRIMS; i++) {
+        RECT pixel = {SIZE, 0, 2, 1};
+        ClearOTag(cdb->ot, OTSIZE);
+        addPrim(cdb->ot, &tris[i * 2 + 1]);
+        addPrim(cdb->ot, &tpages[i]);
+        DrawOTag(cdb->ot);
+        DrawSync(0);
+        StoreImage(&pixel, (u_long*)right);
+        DrawSync(0);
     }
     StoreImage(&rect, (u_long*)left);
     DrawSync(0);
