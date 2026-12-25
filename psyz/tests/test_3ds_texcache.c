@@ -527,8 +527,10 @@ static int ExpectSampledTexelsRight(int places) {
                 vram[y * TC_VRAM_W + x] ^= 0x0100;
                 Tc_NoteWrite(&cache, x, y, 1, 1);
             }
+            // now and then through a window: 64 texels that repeat
             TcKey k = Tc_MakeKey(
-                Rand16() % PAGES, (uint16_t)((480 + Rand16() % CLUTS) << 6), 0);
+                Rand16() % PAGES, (uint16_t)((480 + Rand16() % CLUTS) << 6),
+                Rand16() % 4 ? 0 : 0x18 | 0x18 << 5);
             const int block = Rand16() % 2 * 8 + Rand16() % 4;
             const int slot = Sample(vram, &k, 1ull << block);
             if (slot == TC_NO_SLOT) {
@@ -577,6 +579,35 @@ ZTEST(tex3ds, a_texture_window_reads_the_whole_page) {
     Tc_NoteWrite(&cache, 256 + 130, 0, 1, 1);
     zexpect_s32_eq(slot, Sample(vram, &k, 1));
     zexpect_s32_eq(1, written);
+    free(vram);
+}
+
+ZTEST(tex3ds, colours_written_again_leave_a_window_alone) {
+    uint16_t* vram = NewVram();
+    InitCache();
+    TcKey k = Tc_MakeKey(0x01, (300 << 6) | 2, 0x18 | 0x18 << 5);
+    int slot = Sample(vram, &k, ALL_BLOCKS);
+    zexpect_s32_eq(64, written);
+    // the same colours: the texels, which are slow to look at, are left alone
+    Tc_BeginFrame(&cache, 2);
+    Tc_NoteWrite(&cache, 32, 300, 16, 1);
+    zexpect_s32_eq(slot, Sample(vram, &k, ALL_BLOCKS));
+    zexpect_s32_eq(0, written);
+    zexpect_u32_eq(0, cache.stats.unchanged);
+    // another colour
+    Tc_BeginFrame(&cache, 3);
+    vram[300 * TC_VRAM_W + 40] ^= 0x0100;
+    Tc_NoteWrite(&cache, 40, 300, 1, 1);
+    Sample(vram, &k, ALL_BLOCKS);
+    zexpect_s32_eq(64, written);
+    // and both at once: a colour and a texel
+    Tc_BeginFrame(&cache, 4);
+    vram[300 * TC_VRAM_W + 40] ^= 0x0100;
+    vram[64] ^= 0x0001;
+    Tc_NoteWrite(&cache, 40, 300, 1, 1);
+    Tc_NoteWrite(&cache, 64, 0, 1, 1);
+    zexpect_s32_eq(slot, Sample(vram, &k, ALL_BLOCKS));
+    zexpect_s32_ne(0, written);
     free(vram);
 }
 
