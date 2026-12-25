@@ -306,7 +306,8 @@ void Tc_BlendRect(
     for (int y = rect->y; y < rect->y + rect->h; y++) {
         uint16_t* p = &vram[y * TC_VRAM_W + rect->x];
         for (int x = 0; x < rect->w; x++) {
-            p[x] = r[p[x] & 31] | g[p[x] >> 5 & 31] | b[p[x] >> 10 & 31];
+            p[x] = r[p[x] & 31] | g[p[x] >> 5 & 31] | b[p[x] >> 10 & 31] |
+                   (color & 0x8000);
         }
     }
 }

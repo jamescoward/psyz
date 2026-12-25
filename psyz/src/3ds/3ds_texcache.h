@@ -188,8 +188,8 @@ bool Tc_UsesWrappedClut(
     const uint16_t* vram, const TcKey* key, uint64_t blocks);
 
 // Draws a rectangle of one colour, inside VRAM, over a PS1 image of VRAM: mode
-// is the PS1 blend mode (0 to 3), or -1 for an opaque one. The mask settings
-// are off.
+// is the PS1 blend mode (0 to 3), or -1 for an opaque one. Every pixel gets the
+// colour's bit 15, for a game that forces the mask bit. The mask isn't checked.
 void Tc_BlendRect(uint16_t* vram, const TcRect* rect, uint16_t color, int mode);
 
 // ===== VRAM write tracking =====
