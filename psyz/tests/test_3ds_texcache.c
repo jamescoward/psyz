@@ -304,7 +304,8 @@ ZTEST(tex3ds, blend_rect_blends_as_the_ps1) {
     uint16_t* vram = NewVram();
     const TcRect rect = {33, 241, 150, 13};
     for (int mode = -1; mode < 4; mode++) {
-        const uint16_t color = Rand16() & 0x7FFF;
+        // two of the modes with the mask bit forced
+        const uint16_t color = (Rand16() & 0x7FFF) | (mode & 1 ? 0 : 0x8000);
         int wrong = 0;
         memcpy(vram, before, TC_VRAM_W * TC_VRAM_H * sizeof(uint16_t));
         Tc_BlendRect(vram, &rect, color, mode);
@@ -313,7 +314,7 @@ ZTEST(tex3ds, blend_rect_blends_as_the_ps1) {
             uint16_t want = before[i];
             if (x >= rect.x && x < rect.x + rect.w && y >= rect.y &&
                 y < rect.y + rect.h) {
-                want = 0;
+                want = color & 0x8000;
                 for (int shift = 0; shift < 15; shift += 5) {
                     want |= (uint16_t)(Blended(before[i] >> shift & 31,
                                                color >> shift & 31, mode)

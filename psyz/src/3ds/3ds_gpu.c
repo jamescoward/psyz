@@ -1703,7 +1703,7 @@ static void NoteCpuWrite(int x, int y, int w, int h);
 // Returns false when it is one for the GPU.
 static bool DrawOnShadow(const PVert* o, int w, int h, bool semi) {
     int x0 = o->x, y0 = o->y, x1 = o->x + w - 1, y1 = o->y + h - 1;
-    if (w * h > MAX_CPU_PIXELS || mask_set || mask_check ||
+    if (w * h > MAX_CPU_PIXELS || mask_check ||
         !ClipToArea(&x0, &y0, &x1, &y1)) {
         return false;
     }
@@ -1719,9 +1719,9 @@ static bool DrawOnShadow(const PVert* o, int w, int h, bool semi) {
         return false;
     }
     const TcRect rect = {x0, y0, x1 - x0 + 1, y1 - y0 + 1};
-    Tc_BlendRect(
-        shadow, &rect, (u16)(o->r >> 3 | o->g >> 3 << 5 | o->b >> 3 << 10),
-        semi ? cur_tpage >> 5 & 3 : -1);
+    const int color = o->r >> 3 | o->g >> 3 << 5 | o->b >> 3 << 10;
+    Tc_BlendRect(shadow, &rect, (u16)(color | (mask_set ? 0x8000 : 0)),
+                 semi ? cur_tpage >> 5 & 3 : -1);
     NoteCpuWrite(rect.x, rect.y, rect.w, rect.h);
     return true;
 }
