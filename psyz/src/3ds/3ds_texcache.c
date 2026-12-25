@@ -692,9 +692,8 @@ int Tc_Refresh(TcCache* c, int slot, const TcKey* key, const uint16_t* vram,
     TcEntry* e = &c->slots[slot];
     // The part of a CLUT that wraps may have been behind when the hash was
     // taken for blocks that don't use it (Tc_UsesWrappedClut).
-    if (key->depth < 2 && !key->twin &&
-        (!e->clut_version || ClutWraps(key) ||
-         ClutVersion(c, key) > e->clut_version)) {
+    if (key->depth < 2 && (!e->clut_version || ClutWraps(key) ||
+                           ClutVersion(c, key) > e->clut_version)) {
         const uint32_t clut_hash = HashClut(vram, key);
         if (e->decoded && e->clut_hash != clut_hash) {
             const int before = slot;
