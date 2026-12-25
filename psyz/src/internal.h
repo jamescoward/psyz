@@ -23,6 +23,18 @@
 #define VRAM_W 1024
 #define VRAM_H 512
 
+// The PS1 skips a triangle with two corners more than 1023 pixels apart across
+// or 511 down. It draws a quad as two triangles, and looks at each on its own.
+static inline int Psyz_TooFar(int a, int b, int most) {
+    return a - b > most || b - a > most;
+}
+static inline int Psyz_TriangleTooLarge(
+    int x0, int y0, int x1, int y1, int x2, int y2) {
+    return Psyz_TooFar(x0, x1, 1023) || Psyz_TooFar(x1, x2, 1023) ||
+           Psyz_TooFar(x2, x0, 1023) || Psyz_TooFar(y0, y1, 511) ||
+           Psyz_TooFar(y1, y2, 511) || Psyz_TooFar(y2, y0, 511);
+}
+
 // how many StoreImage can be queued without a DrawSync(0)
 #define MAX_PENDING_STORES 16
 

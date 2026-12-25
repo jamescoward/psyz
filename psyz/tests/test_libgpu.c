@@ -1950,6 +1950,57 @@ static void SetShearedTile(
     poly->clut = 0;
 }
 
+// Draws four quads: the last corner or the first is too far away in the first
+// two, both halves have one that is in the third, and the fourth is as large as
+// they get. Checks a pixel of each half.
+static void ExpectLargeTrianglesSkipped(void) {
+    static const short corners[4][8] = {
+        {16, 32, 48, 32, 16, 64, 48, 700},
+        {64, -600, 96, 32, 64, 64, 96, 64},
+        {112, 32, 144, 32, 112, 700, 144, 700},
+        {160, 32, 192, 32, 160, 543, 192, 543},
+    };
+    static const char drawn[4][2] = {{1, 0}, {0, 1}, {0, 0}, {1, 1}};
+    TEST_PRIMS(POLY_F4, poly, 4);
+    zimage frame;
+
+    ClearImage(&cdb->draw.clip, 0, 0, 0);
+    ClearOTag(cdb->ot, OTSIZE);
+    for (int i = 0; i < 4; i++) {
+        const short* c = corners[i];
+        setPolyF4(&poly[i]);
+        setRGB0(&poly[i], 248, 0, 0);
+        setXY4(&poly[i], c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
+        AddPrim(cdb->ot, &poly[i]);
+    }
+    DrawOTag(cdb->ot);
+    DrawSync(0);
+    VSync(0);
+    PutDispEnv(&cdb->disp);
+    frame = zimage_frontbuffer();
+    for (int i = 0; i < 4; i++) {
+        const int x = 16 + i * 48;
+        zexpect_u16_eq(drawn[i][0] ? 31 : 0, FramePixel(&frame, x + 6, 38));
+        zexpect_u16_eq(drawn[i][1] ? 31 : 0, FramePixel(&frame, x + 28, 60));
+    }
+    zimage_free(&frame);
+}
+
+ZTEST(gpu, large_triangles_are_skipped) {
+    zskip_targets("ppsspp;psp"); // not in the PSP's renderer yet
+    ExpectLargeTrianglesSkipped();
+}
+
+ZTEST(gpu, software_renderer_skips_large_triangles) {
+    if (Psyz_VideoSetSoftwareRenderer(1)) {
+        zskip("no software renderer");
+    }
+    PutDrawEnv(&cdb->draw);
+    PutDispEnv(&cdb->disp);
+    ExpectLargeTrianglesSkipped();
+    Psyz_VideoSetSoftwareRenderer(0);
+}
+
 ZTEST(gpu, polygon_corner_sampling) {
     zskip_targets("ppsspp"); // subpixel vertex emulation broken
     // the PICA200 fills exact coverage; the PS1 steps its slanted edges in
