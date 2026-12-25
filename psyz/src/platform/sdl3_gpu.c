@@ -1550,6 +1550,10 @@ int Draw_ExequeSync() {
     return 0;
 }
 
+static bool TooLarge(const Vertex* a, const Vertex* b, const Vertex* c) {
+    return Psyz_TriangleTooLarge(a->x, a->y, b->x, b->y, c->x, c->y);
+}
+
 // optimization to avoid sampling the VRAM on an untextured batch draw
 static bool batch_has_texture = false;
 int Draw_PushPrim(u_long* packets, int max_len) {
@@ -1599,21 +1603,23 @@ int Draw_PushPrim(u_long* packets, int max_len) {
             packets += wr;
             len -= wr;
 
-            index_cur[0] = n_vertices + 0;
-            index_cur[1] = n_vertices + 1;
-            index_cur[2] = n_vertices + 2;
+            nVertices = 3;
+            nIndices = 0;
+            if (!TooLarge(&vertex_cur[0], &vertex_cur[1], &vertex_cur[2])) {
+                index_cur[nIndices++] = n_vertices + 0;
+                index_cur[nIndices++] = n_vertices + 1;
+                index_cur[nIndices++] = n_vertices + 2;
+            }
             if (code & EXTRA_VERTEX) {
-                index_cur[3] = n_vertices + 1;
-                index_cur[4] = n_vertices + 3;
-                index_cur[5] = n_vertices + 2;
                 nVertices = 4;
-                nIndices = 6;
                 wr = writePacket(v, code, len, packets, &pad3);
                 packets += wr;
                 len -= wr;
-            } else {
-                nVertices = 3;
-                nIndices = 3;
+                if (!TooLarge(&vertex_cur[1], &vertex_cur[3], &vertex_cur[2])) {
+                    index_cur[nIndices++] = n_vertices + 1;
+                    index_cur[nIndices++] = n_vertices + 3;
+                    index_cur[nIndices++] = n_vertices + 2;
+                }
             }
             if (isGouraud && wr == 2 + isTextured) {
                 packets--;
@@ -1634,7 +1640,9 @@ int Draw_PushPrim(u_long* packets, int max_len) {
             }
 
             SET_TC_ALL(vertex_cur, tpage, clut);
-            Draw_EnqueueBuffer(nVertices, nIndices);
+            if (nIndices) {
+                Draw_EnqueueBuffer(nVertices, nIndices);
+            }
         } else {
             // shouldn't happen on a normal PSX application
             WARNF("code %02X not supported", code);

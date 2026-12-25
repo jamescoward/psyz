@@ -241,6 +241,11 @@ static void RasterTriangle(
     }
 }
 
+static bool TooLarge(u32 a, u32 b, u32 c) {
+    return Psyz_TriangleTooLarge(Sign11(a), Sign11(a >> 16), Sign11(b),
+                                 Sign11(b >> 16), Sign11(c), Sign11(c >> 16));
+}
+
 static SwVertex VertexXY(u32 word, u32 color) {
     SwVertex v = {0};
     v.x = Sign11(word) + draw_offset.x;
@@ -494,10 +499,12 @@ static int Software_PushPrim(u_long* words, int max_len) {
             return max_len;
         }
         SwVertex v[4] = {0};
+        u32 xy[4] = {0}; // as in the packet: the grid stretches the others
         u16 clut = 0;
         u16 tpage = cur_tpage;
         u32 color = words[0];
         for (int i = 0; i < count && at < max_len; i++) {
+            xy[i] = words[at];
             v[i] = VertexXY(words[at++], color);
             if (textured && at < max_len) {
                 u32 uv = words[at++];
@@ -513,9 +520,11 @@ static int Software_PushPrim(u_long* words, int max_len) {
                 color = words[at++];
             }
         }
-        RasterTriangle(v[0], v[1], v[2], textured, raw_texture, semi, gouraud,
-                       tpage, clut, false);
-        if (count == 4) {
+        if (!TooLarge(xy[0], xy[1], xy[2])) {
+            RasterTriangle(v[0], v[1], v[2], textured, raw_texture, semi,
+                           gouraud, tpage, clut, false);
+        }
+        if (count == 4 && !TooLarge(xy[1], xy[3], xy[2])) {
             RasterTriangle(v[1], v[3], v[2], textured, raw_texture, semi,
                            gouraud, tpage, clut, false);
         }

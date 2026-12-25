@@ -1737,16 +1737,9 @@ static PVert VertexXY(u32 word, u32 color) {
     return v;
 }
 
-// the PS1 skips polygons wider than 1023 or taller than 511 pixels
-static bool TooLarge(const PVert* p, int n) {
-    for (int i = 0; i < n; i++) {
-        for (int j = i + 1; j < n; j++) {
-            if (abs(p[i].x - p[j].x) > 1023 || abs(p[i].y - p[j].y) > 511) {
-                return true;
-            }
-        }
-    }
-    return false;
+static bool TooLarge(const PVert* p) {
+    return Psyz_TriangleTooLarge(
+        p[0].x, p[0].y, p[1].x, p[1].y, p[2].x, p[2].y);
 }
 
 static int PushPolygon(u_long* words, int max_len, int code) {
@@ -1754,7 +1747,7 @@ static int PushPolygon(u_long* words, int max_len, int code) {
     const bool gouraud = (code & GOURAUD) != 0;
     const bool semi = (code & SEMITRANSP) != 0;
     const bool raw = textured && (code & 1);
-    const int count = (code & EXTRA_VERTEX) ? 4 : 3;
+    int count = (code & EXTRA_VERTEX) ? 4 : 3;
     const int required = 1 + count * (1 + textured) + (count - 1) * gouraud;
     if (max_len < required) {
         return max_len;
@@ -1786,8 +1779,16 @@ static int PushPolygon(u_long* words, int max_len, int code) {
             v[i].b = v[0].b;
         }
     }
-    if (TooLarge(v, count)) {
+    // a quad's other triangle has its last three vertices
+    const bool first = !TooLarge(v), other = count == 4 && !TooLarge(&v[1]);
+    if (!first && !other) {
         return at;
+    }
+    if (count == 4 && !(first && other)) {
+        count = 3;
+        if (other) {
+            memmove(&v[0], &v[1], 3 * sizeof(v[0]));
+        }
     }
     if (count == 4 && !textured && !gouraud && v[0].x == v[2].x &&
         v[1].x == v[3].x && v[0].y == v[1].y && v[2].y == v[3].y &&
