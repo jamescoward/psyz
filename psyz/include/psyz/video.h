@@ -445,6 +445,14 @@ int Psyz_3dsBeginLayer(int layer, const void* from, const void* to);
 int Psyz_3dsEndLayer(void);
 
 /**
+ * @brief Have the next Psyz_3dsEndLayer draw the layer in any case
+ *
+ * For when a texture or a CLUT has changed in VRAM: the comparison only sees
+ * the primitives.
+ */
+void Psyz_3dsRedrawLayer(int layer);
+
+/**
  * @brief Show a layer on the lower screen, or hide it, as at first
  *
  * It shows in the modes PSYZ_3DS_LOWER_PANEL and PSYZ_3DS_LOWER_DISPLAY.

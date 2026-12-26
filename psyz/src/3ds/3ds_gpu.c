@@ -241,7 +241,8 @@ typedef struct {
     u32 *list, *drawn; // the primitives taken so far, and those it shows
     int used, room, drawn_used, drawn_room;
     bool shown;
-    int x, y; // where, on the bottom screen
+    bool stale; // to be drawn, whatever its primitives
+    int x, y;   // where, on the bottom screen
 } Layer;
 static Layer layers[PSYZ_3DS_LAYERS];
 static Layer* drawing_layer; // draws go there and not to VRAM
@@ -3056,7 +3057,7 @@ int Psyz_3dsEndLayer(void) {
     if (!taking.from) {
         LoadGpuState(&taking.before);
     }
-    if (l->used == l->drawn_used &&
+    if (!l->stale && l->used == l->drawn_used &&
         (!l->used ||
          !memcmp(l->list, l->drawn, (size_t)l->used * sizeof(u32)))) {
         return 0;
@@ -3068,9 +3069,16 @@ int Psyz_3dsEndLayer(void) {
     l->drawn = list;
     l->drawn_room = room;
     l->drawn_used = l->used;
+    l->stale = false;
     DrawLayer(l);
     lower_dirty |= l->shown;
     return 1;
+}
+
+void Psyz_3dsRedrawLayer(int layer) {
+    if (layer >= 0 && layer < PSYZ_3DS_LAYERS) {
+        layers[layer].stale = true;
+    }
 }
 
 void Psyz_3dsShowLayer(int layer, int on, int x, int y) {
