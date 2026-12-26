@@ -87,7 +87,9 @@ the panel instead of VRAM: all of a display list, or the packets from one
 address to another, such as a game's windows out of a list with its scene. The
 layer keeps those primitives as words, and `Psyz_3dsEndLayer` only draws them
 when they differ from the ones that it shows. A layer takes 256 KB of video
-memory, from the first use on.
+memory, from the first use on. `Psyz_3dsShowLayerAbove` shows one on the top
+screen, over the picture that is kept there, with 512 KB more for a copy of that
+picture.
 
 **HOME and sleep.** HOME opens the HOME Menu at the game's next VSync; closing
 the program from there ends it. While the HOME Menu is open or the console
