@@ -88,6 +88,22 @@ static inline int SignExtend11(int v) {
     return x & 0x400 ? x - 0x800 : x;
 }
 
+static void SetDrawModeBits(u32 bits, u32 mask) {
+    u_long mode;
+    GPU_STATUS = (GPU_STATUS & ~mask) | (bits & mask);
+    mode = GPU_STATUS & 0x7FF;
+    Draw_SetTexpageMode((ParamDrawTexpageMode*)&mode);
+}
+
+// A textured polygon's texture page stays in effect after it, with its blend
+// mode and colour depth: untextured primitives and sprites that follow use it.
+static void KeepPolygonTexpage(const u_long* packet, int len, int code) {
+    const int at = code & 0x10 ? 5 : 4; // shaded: a colour in between
+    if ((code & 0xE4) == 0x24 && at < len) {
+        SetDrawModeBits((u32)packet[at] >> 16, 0x1FF);
+    }
+}
+
 static void DispatchPackets(u_long* buf, int len) {
     RECT rect;
     unsigned int x, y;
@@ -152,7 +168,9 @@ static void DispatchPackets(u_long* buf, int len) {
             break;
         default:
             if (code >= 0x20 && code < 0x80) {
-                i += Draw_PushPrim(&buf[i], len - i) - 1;
+                const int words = Draw_PushPrim(&buf[i], len - i);
+                KeepPolygonTexpage(&buf[i], len - i, code);
+                i += words - 1;
                 break;
             }
             if (user_gpu_commands[code].handler) {

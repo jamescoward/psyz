@@ -918,6 +918,73 @@ ZTEST(gpu, alternating_blend_modes_keep_the_order) {
     zexpect_s32_gt(SIZE * SIZE / 2, drawn); // most of it was drawn on
 }
 
+// A textured polygon's texture page, with its blend mode, stays in effect for
+// the untextured primitives after it, also when none of the polygon is drawn.
+ZTEST(gpu, textured_polygon_sets_the_draw_mode) {
+    enum { MODES = 4, CELLS = MODES * 2, SIZE = 16 };
+    // 12 on 16 of 31: average, add, subtract, add a quarter
+    static const int expected[MODES] = {14, 28, 4, 19};
+#ifdef __psx__
+    const int tolerance = 0;
+#else
+    const int tolerance = 2; // some renderers blend at 8 bits
+#endif
+    TEST_PRIMS(TILE, backs, CELLS);
+    TEST_PRIMS(TILE, tiles, CELLS);
+    TEST_PRIMS(DR_MODE, others, CELLS);
+    TEST_PRIMS(POLY_FT4, flat, MODES);
+    TEST_PRIMS(POLY_GT4, shaded, MODES);
+    zimage frame;
+    int i;
+
+    for (i = 0; i < CELLS; i++) {
+        const int mode = i % MODES;
+        const int x = mode * SIZE;
+        const int y = i / MODES * SIZE;
+        const u_short tpage = getTPage(0, mode, 640, 0);
+
+        setTile(&tiles[i]);
+        setSemiTrans(&tiles[i], 1);
+        setXY0(&tiles[i], x, y);
+        setWH(&tiles[i], SIZE, SIZE);
+        setRGB0(&tiles[i], 96, 96, 96);
+        addPrim(cdb->ot, &tiles[i]); // the last one added is drawn first
+        // all four corners are the same point: the polygon covers nothing
+        if (i < MODES) {
+            setPolyFT4(&flat[mode]);
+            setXY4(&flat[mode], x, y, x, y, x, y, x, y);
+            flat[mode].tpage = tpage;
+            addPrim(cdb->ot, &flat[mode]);
+        } else {
+            setPolyGT4(&shaded[mode]);
+            setXY4(&shaded[mode], x, y, x, y, x, y, x, y);
+            shaded[mode].tpage = tpage;
+            addPrim(cdb->ot, &shaded[mode]);
+        }
+        SetDrawMode(
+            &others[i], 0, 0, getTPage(0, (mode + 1) % MODES, 0, 0), NULL);
+        addPrim(cdb->ot, &others[i]);
+        setTile(&backs[i]);
+        setXY0(&backs[i], x, y);
+        setWH(&backs[i], SIZE, SIZE);
+        setRGB0(&backs[i], 128, 128, 128);
+        addPrim(cdb->ot, &backs[i]);
+    }
+    DrawOTag(cdb->ot);
+    DrawSync(0);
+    VSync(0);
+    PutDispEnv(&cdb->disp);
+    frame = zimage_frontbuffer();
+    for (i = 0; i < CELLS; i++) {
+        const int pixel = FramePixel(&frame, i % MODES * SIZE + SIZE / 2,
+                                     i / MODES * SIZE + SIZE / 2) &
+                          31;
+        zexpect_s32_le(expected[i % MODES] + tolerance, pixel);
+        zexpect_s32_ge(expected[i % MODES] - tolerance, pixel);
+    }
+    zimage_free(&frame);
+}
+
 ZTEST(gpu, draw_sprt_8bpp) {
     TIM_IMAGE tim;
     zassert_s32_eq(0, OpenTIM((u_long*)img_4bpp));
