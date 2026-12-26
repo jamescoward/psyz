@@ -343,7 +343,8 @@ typedef enum {
  * The upper screen always shows the PS1's display, unless
  * Psyz_3dsHoldUpperScreen is on.
  *
- * Only the 3DS backend has this function and the five after it.
+ * Only the 3DS backend has this function and the ones below it that start with
+ * Psyz_3ds.
  *
  * @param mode The new mode
  * @return 0 on success, -1 if there is no memory for it
@@ -407,6 +408,61 @@ int Psyz_3dsDrawUpper(int x, int y, int w, int h, const unsigned short* pixels);
  * columns from the left, each from the bottom up. It must stay valid.
  */
 void Psyz_3dsSetLogBuffer(unsigned short* pixels);
+
+/** Pictures that go over the panel on the lower screen, the last one on top */
+#define PSYZ_3DS_LAYERS 2
+
+/**
+ * @brief Send primitives to a layer of the lower screen, and not to VRAM
+ *
+ * Until Psyz_3dsEndLayer, the layer takes the primitives of the display lists
+ * whose packets are in memory from `from` on and before `to`: the windows that
+ * belong on the lower screen, out of a list with the scene in it. The rest is
+ * drawn as always. The layer takes everything when `from` is NULL, for a
+ * display list of its own. Such a list starts with the GPU's state as after
+ * ResetGraph, and what it changes there is undone after it.
+ *
+ * A layer is 320x240 pixels, and nothing is drawn where it has no primitives.
+ * The drawing offset doesn't count in it: a primitive goes where its own
+ * coordinates say, whichever of its two buffers the program draws. Textures and
+ * CLUTs come from VRAM.
+ *
+ * @param layer 0 to PSYZ_3DS_LAYERS - 1
+ * @param from Start of the packets, or NULL
+ * @param to Their end
+ * @return 0 on success, -1 if there is no memory for it or a layer is open
+ */
+int Psyz_3dsBeginLayer(int layer, const void* from, const void* to);
+
+/**
+ * @brief End what Psyz_3dsBeginLayer began
+ *
+ * The layer is drawn now, but only if its primitives aren't the same as the
+ * last time. With none, it is empty.
+ *
+ * @return 1 if it was drawn, else 0
+ */
+int Psyz_3dsEndLayer(void);
+
+/**
+ * @brief Have the next Psyz_3dsEndLayer draw the layer in any case
+ *
+ * For when a texture or a CLUT has changed in VRAM: the comparison only sees
+ * the primitives.
+ */
+void Psyz_3dsRedrawLayer(int layer);
+
+/**
+ * @brief Show a layer on the lower screen, or hide it, as at first
+ *
+ * It shows in the modes PSYZ_3DS_LOWER_PANEL and PSYZ_3DS_LOWER_DISPLAY.
+ *
+ * @param layer The layer
+ * @param on 1 to show it
+ * @param x Where its left edge goes
+ * @param y Where its top edge goes
+ */
+void Psyz_3dsShowLayer(int layer, int on, int x, int y);
 
 #ifdef __cplusplus
 }

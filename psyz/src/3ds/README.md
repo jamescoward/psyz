@@ -82,6 +82,13 @@ screen's last picture there meanwhile, at half brightness. The log can go to
 memory instead (`Psyz_3dsSetLogBuffer`). A panel that doesn't change is drawn
 once. Without these calls the bottom screen shows the log and the statistics.
 
+**Layers.** `Psyz_3dsBeginLayer` sends primitives to a transparent picture over
+the panel instead of VRAM: all of a display list, or the packets from one
+address to another, such as a game's windows out of a list with its scene. The
+layer keeps those primitives as words, and `Psyz_3dsEndLayer` only draws them
+when they differ from the ones that it shows. A layer takes 256 KB of video
+memory, from the first use on.
+
 **HOME and sleep.** HOME opens the HOME Menu at the game's next VSync; closing
 the program from there ends it. While the HOME Menu is open or the console
 sleeps, no time passes for the PS1: the root counters and the vblank
