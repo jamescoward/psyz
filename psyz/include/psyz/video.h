@@ -409,11 +409,12 @@ int Psyz_3dsDrawUpper(int x, int y, int w, int h, const unsigned short* pixels);
  */
 void Psyz_3dsSetLogBuffer(unsigned short* pixels);
 
-/** Pictures that go over the panel on the lower screen, the last one on top */
-#define PSYZ_3DS_LAYERS 2
+/** Pictures that go over the panel on the lower screen, the last one on top, or
+ * over what the upper one keeps */
+#define PSYZ_3DS_LAYERS 3
 
 /**
- * @brief Send primitives to a layer of the lower screen, and not to VRAM
+ * @brief Send primitives to a layer, and not to VRAM
  *
  * Until Psyz_3dsEndLayer, the layer takes the primitives of the display lists
  * whose packets are in memory from `from` on and before `to`: the windows that
@@ -422,7 +423,8 @@ void Psyz_3dsSetLogBuffer(unsigned short* pixels);
  * display list of its own. Such a list starts with the GPU's state as after
  * ResetGraph, and what it changes there is undone after it.
  *
- * A layer is 320x240 pixels, and nothing is drawn where it has no primitives.
+ * A layer is 400x240 pixels, of which the lower screen shows the left 320, and
+ * nothing is drawn where it has no primitives.
  * The drawing offset doesn't count in it: a primitive goes where its own
  * coordinates say, whichever of its two buffers the program draws. Textures and
  * CLUTs come from VRAM.
@@ -463,6 +465,21 @@ void Psyz_3dsRedrawLayer(int layer);
  * @param y Where its top edge goes
  */
 void Psyz_3dsShowLayer(int layer, int on, int x, int y);
+
+/**
+ * @brief Show a layer over the picture that Psyz_3dsHoldUpperScreen keeps
+ *
+ * One layer at a time. The kept picture shows through where the layer has
+ * nothing, and is there again without it. A picture from Psyz_3dsDrawUpper
+ * belongs to it. The first call takes 512 KB of video memory.
+ *
+ * @param layer The layer, or -1 for none
+ * @param x Where its left edge goes
+ * @param y Where its top edge goes
+ * @return 0 on success, -1 if there is no such layer, the upper screen isn't
+ * kept, or there is no memory for it
+ */
+int Psyz_3dsShowLayerAbove(int layer, int x, int y);
 
 #ifdef __cplusplus
 }

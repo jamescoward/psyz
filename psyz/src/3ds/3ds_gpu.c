@@ -96,7 +96,8 @@ enum {
     TEX_PAGE = -5,  // drawn 15-bit pages, see page_tex
     TEX_COPY = -6,  // page_tex, for moving its pixels as they are
     TEX_PANEL = -7, // the program's picture for the bottom screen (presenting)
-    TEX_LAYER = -8, // the first of the layers (presenting), then downwards
+    TEX_HELD = -8,  // held_tex (presenting)
+    TEX_LAYER = -9, // the first of the layers (presenting), then downwards
 };
 enum {
     BLEND_NONE = 0,
@@ -226,8 +227,17 @@ static bool hold_top, top_held, top_dimmed;
 #define UPPER_MAX_W 192
 static Area upper_area;
 static bool upper_dirty; // it isn't on the top screen yet
+// The layer that is over the kept picture (Psyz_3dsShowLayerAbove), or -1. It
+// changes, so held_tex has a copy of what is under it, as the target has it:
+// rotated, and in its lower left part.
+static int above = -1, above_x, above_y;
+static bool above_dirty; // the top screen doesn't show it as it is now
+static C3D_Tex held_tex; // made on first use
+static bool held_copied; // it has the picture that is kept now
+#define HELD_W 256
+#define HELD_H 512
 
-// Pictures of the lower screen's size that primitives are drawn to in place of
+// Pictures of the upper screen's size that primitives are drawn to in place of
 // VRAM (Psyz_3dsBeginLayer). The alpha of a pixel says whether anything is
 // there. A layer's primitives are kept as a list of words first: it is only
 // drawn when they aren't the ones that it shows.
@@ -242,7 +252,7 @@ typedef struct {
     int used, room, drawn_used, drawn_room;
     bool shown;
     bool stale; // to be drawn, whatever its primitives
-    int x, y;   // where, on the bottom screen
+    int x, y;   // where, on the bottom screen, which shows 320 pixels of it
 } Layer;
 static Layer layers[PSYZ_3DS_LAYERS];
 static Layer* drawing_layer; // draws go there and not to VRAM
@@ -650,6 +660,8 @@ static C3D_Tex* TexOf(int tex) {
         return &page_tex;
     case TEX_PANEL:
         return &panel_tex;
+    case TEX_HELD:
+        return &held_tex;
     default:
         if (tex <= TEX_LAYER) {
             return &layers[TEX_LAYER - tex].tex;
@@ -1046,6 +1058,11 @@ void Psyz_3dsGpuShutdown(void) {
     }
     if (panel_tex.data) {
         C3D_TexDelete(&panel_tex);
+    }
+    if (held_tex.data) {
+        C3D_TexDelete(&held_tex);
+        memset(&held_tex, 0, sizeof(held_tex));
+        held_copied = false;
     }
     for (int i = 0; i < PSYZ_3DS_LAYERS; i++) {
         if (layers[i].rt) {
@@ -2580,6 +2597,44 @@ static void DrawDisplay(bool rgb24, Area to) {
     DrawQuad(&s, from, to);
 }
 
+// Fills held_tex with the top screen's target, after what has been drawn there.
+static void CopyHeld(void) {
+    FlushBatch();
+    // both are tiled, and the last row of either comes first
+    const u32 strip = TOP_H * 8 * sizeof(u32);
+    const u32 gap = (HELD_W - TOP_H) * 8 * sizeof(u32);
+    u32* to = (u32*)held_tex.data + (HELD_H - TOP_W) * HELD_W;
+    FlushTextures();
+    C3D_FrameSplit(GX_CMDLIST_FLUSH);
+    C3D_SyncTextureCopy(
+        (ctru_u32*)top_rt->frameBuf.colorBuf, GX_BUFFER_DIM(strip >> 4, 0),
+        (ctru_u32*)to, GX_BUFFER_DIM(strip >> 4, gap >> 4), strip * TOP_W / 8,
+        GX_TRANSFER_RAW_COPY(1));
+    DrawOnScreen(top_rt, &proj_top);
+    held_copied = true;
+}
+
+// The kept picture without what was over it.
+static void DrawHeld(void) {
+    static const PVert corners[6] = {
+        {.x = 0, .y = 0, .u = TOP_H, .v = TOP_W},
+        {.x = TOP_W, .y = 0, .u = TOP_H, .v = 0},
+        {.x = 0, .y = TOP_H, .u = 0, .v = TOP_W},
+        {.x = TOP_W, .y = 0, .u = TOP_H, .v = 0},
+        {.x = TOP_W, .y = TOP_H, .u = 0, .v = 0},
+        {.x = 0, .y = TOP_H, .u = 0, .v = TOP_W},
+    };
+    const DrawState s = {.tex = TEX_HELD, .raw = true, .pass = PASS_ALL};
+    ApplyState(&s);
+    if (vused + 6 <= vcap) {
+        for (int i = 0; i < 6; i++) {
+            varena[vused++] = MakeVtx(&corners[i], false, 0xFF);
+        }
+    }
+    FlushBatch();
+    state_valid = false;
+}
+
 static void PresentTop(bool rgb24) {
     if (top_held) {
         // drawn on without clearing it: the target still has the last picture
@@ -2600,6 +2655,25 @@ static void PresentTop(bool rgb24) {
             s.pass = PASS_ALL;
             DrawQuad(&s, from, upper_area);
             upper_dirty = false;
+            held_copied = false;
+            above_dirty |= above >= 0;
+        }
+        if (above_dirty && held_tex.data) {
+            if (held_copied) {
+                DrawHeld();
+            } else {
+                CopyHeld();
+            }
+            if (above >= 0 && layers[above].rt) {
+                const Area from = {0, 0, TOP_W, TOP_H};
+                const Area to = {above_x, above_y, TOP_W, TOP_H};
+                DrawState s = {0};
+                s.tex = (s8)(TEX_LAYER - above);
+                s.raw = true;
+                s.pass = PASS_OPAQUE;
+                DrawQuad(&s, from, to);
+            }
+            above_dirty = false;
         }
         return;
     }
@@ -2890,6 +2964,8 @@ void Psyz_3dsHoldUpperScreen(int on) {
         top_held = true;
         top_dimmed = false;
         upper_dirty = false;
+        held_copied = false;
+        above_dirty = above >= 0;
     }
 }
 
@@ -2963,8 +3039,8 @@ static void LoadTakenState(const u32* state) {
     twin = state[1];
     area_x0 = MAX((s16)state[2], 0);
     area_y0 = MAX((s16)(state[2] >> 16), 0);
-    area_x1 = MIN((s16)state[3], BOTTOM_W - 1);
-    area_y1 = MIN((s16)(state[3] >> 16), BOTTOM_H - 1);
+    area_x1 = MIN((s16)state[3], TOP_W - 1);
+    area_y1 = MIN((s16)(state[3] >> 16), TOP_H - 1);
 }
 
 static bool InitLayer(Layer* l) {
@@ -3040,8 +3116,7 @@ int Psyz_3dsBeginLayer(int layer, const void* from, const void* to) {
     taking.from = from;
     taking.to = to;
     if (!from) {
-        const GpuState whole = {
-            .area_x1 = BOTTOM_W - 1, .area_y1 = BOTTOM_H - 1};
+        const GpuState whole = {.area_x1 = TOP_W - 1, .area_y1 = TOP_H - 1};
         taking.before = SaveGpuState();
         LoadGpuState(&whole);
     }
@@ -3072,6 +3147,7 @@ int Psyz_3dsEndLayer(void) {
     l->stale = false;
     DrawLayer(l);
     lower_dirty |= l->shown;
+    above_dirty |= above == l - layers;
     return 1;
 }
 
@@ -3093,6 +3169,22 @@ void Psyz_3dsShowLayer(int layer, int on, int x, int y) {
         l->y = y;
         lower_dirty = true;
     }
+}
+
+int Psyz_3dsShowLayerAbove(int layer, int x, int y) {
+    if (layer < -1 || layer >= PSYZ_3DS_LAYERS || !top_held) {
+        return -1;
+    }
+    if (layer >= 0 && !held_tex.data &&
+        !C3D_TexInitVRAM(&held_tex, HELD_W, HELD_H, GPU_RGBA8)) {
+        LOG_ONCE("no memory for a layer on the upper screen");
+        return -1;
+    }
+    above_dirty |= layer != above || x != above_x || y != above_y;
+    above = layer;
+    above_x = x;
+    above_y = y;
+    return 0;
 }
 
 void Psyz_3dsGpuResumed(void) { lower_dirty = true; }
