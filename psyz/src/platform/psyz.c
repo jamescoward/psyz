@@ -27,8 +27,20 @@ static void default_adjust_path(char* dst, const char* src, int maxlen) {
 #ifdef _WIN32
             mkdir(dst, 0);
 #else
+#ifdef __3DS__
+            // Looking for the directory takes some 20 ms in Azahar, so do
+            // it once for each of the two slots.
+            static unsigned char made[2];
+            unsigned int slot = (unsigned int)(dst[2] - '0');
+            int known = slot < 2 && dst[3] == '0' && made[slot];
+            if (slot < 2 && dst[3] == '0') {
+                made[slot] = 1;
+            }
+#else
+            const int known = 0;
+#endif
             struct stat st = {0};
-            if (stat(dst, &st) == -1) {
+            if (!known && stat(dst, &st) == -1) {
                 mkdir(dst, 0755);
             }
 #endif
