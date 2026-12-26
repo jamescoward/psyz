@@ -918,6 +918,62 @@ ZTEST(gpu, alternating_blend_modes_keep_the_order) {
     zexpect_s32_gt(SIZE * SIZE / 2, drawn); // most of it was drawn on
 }
 
+// A textured polygon's texture page, with its blend mode, stays in effect for
+// the untextured primitives after it, also when none of the polygon is drawn.
+ZTEST(gpu, textured_polygon_sets_the_draw_mode) {
+    enum { MODES = 4 };
+    // the background is 8 of 31 and the tile 12: average, add, subtract, quarter
+    static const int expected[MODES] = {10, 20, 0, 11};
+    TEST_PRIMS(TILE, back, 1);
+    TEST_PRIMS(TILE, tiles, MODES);
+    TEST_PRIMS(DR_MODE, resets, MODES);
+    TEST_PRIMS(POLY_FT4, flat, MODES);
+    TEST_PRIMS(POLY_GT4, shaded, MODES);
+    int i, pass;
+
+    for (pass = 0; pass < 2; pass++) {
+        RECT rect = {0, 0, 2, 1};
+        u_long pixels[1];
+        for (i = 0; i < MODES; i++) {
+            void* poly;
+            const u_short tpage = getTPage(0, i, 640, 0);
+            ClearOTag(cdb->ot, OTSIZE);
+            setTile(back);
+            setXY0(back, 0, 0);
+            setWH(back, 16, 16);
+            setRGB0(back, 64, 64, 64);
+            setTile(&tiles[i]);
+            setSemiTrans(&tiles[i], 1);
+            setXY0(&tiles[i], 0, 0);
+            setWH(&tiles[i], 16, 16);
+            setRGB0(&tiles[i], 96, 96, 96);
+            SetDrawMode(
+                &resets[i], 0, 0, getTPage(0, (i + 1) % MODES, 0, 0), NULL);
+            // all four corners are the same point: it covers nothing
+            if (pass) {
+                setPolyGT4(&shaded[i]);
+                setXY4(&shaded[i], 32, 32, 32, 32, 32, 32, 32, 32);
+                shaded[i].tpage = tpage;
+                poly = &shaded[i];
+            } else {
+                setPolyFT4(&flat[i]);
+                setXY4(&flat[i], 32, 32, 32, 32, 32, 32, 32, 32);
+                flat[i].tpage = tpage;
+                poly = &flat[i];
+            }
+            addPrim(cdb->ot, &tiles[i]); // the last one added is drawn first
+            addPrim(cdb->ot, poly);
+            addPrim(cdb->ot, &resets[i]);
+            addPrim(cdb->ot, back);
+            DrawOTag(cdb->ot);
+            DrawSync(0);
+            StoreImage(&rect, pixels);
+            DrawSync(0);
+            zexpect_s32_eq(expected[i], (int)(pixels[0] & 31));
+        }
+    }
+}
+
 ZTEST(gpu, draw_sprt_8bpp) {
     TIM_IMAGE tim;
     zassert_s32_eq(0, OpenTIM((u_long*)img_4bpp));
