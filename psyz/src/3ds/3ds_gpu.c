@@ -96,6 +96,7 @@ enum {
     TEX_PAGE = -5,  // drawn 15-bit pages, see page_tex
     TEX_COPY = -6,  // page_tex, for moving its pixels as they are
     TEX_PANEL = -7, // the program's picture for the bottom screen (presenting)
+    TEX_LAYER = -8, // the first of the layers (presenting), then downwards
 };
 enum {
     BLEND_NONE = 0,
@@ -133,7 +134,7 @@ static bool is_init;
 static shaderProgram_s program;
 static DVLB_s* shader_dvlb;
 static int loc_proj, loc_uvscale;
-static C3D_Mtx proj_vram, proj_top, proj_bottom;
+static C3D_Mtx proj_vram, proj_layer, proj_top, proj_bottom;
 static C3D_AttrInfo attr_info;
 static C3D_BufInfo buf_info;
 
@@ -225,6 +226,43 @@ static bool hold_top, top_held, top_dimmed;
 #define UPPER_MAX_W 192
 static Area upper_area;
 static bool upper_dirty; // it isn't on the top screen yet
+
+// Pictures of the lower screen's size that primitives are drawn to in place of
+// VRAM (Psyz_3dsBeginLayer). The alpha of a pixel says whether anything is
+// there. A layer's primitives are kept as a list of words first: it is only
+// drawn when they aren't the ones that it shows.
+#define LAYER_TEX_W 512
+#define LAYER_TEX_H 256
+#define LAYER_LIST_FIRST 0x1000 // words
+#define LAYER_LIST_MAX 0x20000
+typedef struct {
+    C3D_Tex tex;
+    C3D_RenderTarget* rt;
+    u32 *list, *drawn; // the primitives taken so far, and those it shows
+    int used, room, drawn_used, drawn_room;
+    bool shown;
+    int x, y; // where, on the bottom screen
+} Layer;
+static Layer layers[PSYZ_3DS_LAYERS];
+static Layer* drawing_layer; // draws go there and not to VRAM
+
+// The PS1 GPU's state that a program's display list may leave behind.
+typedef struct {
+    u16 tpage;
+    bool dither;
+    u32 twin;
+    int area_x0, area_y0, area_x1, area_y1;
+    int off_x, off_y;
+    bool mask_set, mask_check;
+} GpuState;
+
+// Between Psyz_3dsBeginLayer and Psyz_3dsEndLayer.
+static struct {
+    Layer* layer;            // NULL: outside of them
+    const u_long *from, *to; // which packets it takes, or NULL for all
+    u32 state[4];            // what the last primitive taken was drawn with
+    GpuState before;         // the game's, when it takes all
+} taking;
 
 // ===== instrumentation =====
 
@@ -327,6 +365,16 @@ static void BindPipeline(void) {
     C3D_TexBind(1, &dither_tex);
 }
 
+// Draws go to VRAM, or to a layer while one is drawn.
+static void OpenTarget(void) {
+    // also resets the viewport and the scissor
+    C3D_FrameDrawOn(drawing_layer ? drawing_layer->rt : vram_rt);
+    C3D_FVUnifMtx4x4(
+        GPU_VERTEX_SHADER, loc_proj, drawing_layer ? &proj_layer : &proj_vram);
+    state_valid = false;
+    scissor_key[0] = -1;
+}
+
 static void BeginFrame(void) {
     if (frame_open) {
         return;
@@ -341,11 +389,8 @@ static void BeginFrame(void) {
     vused = batch_first = 0;
     stage_x = stage_y = 0;
     copies = 0;
-    C3D_FrameDrawOn(vram_rt); // also resets the viewport and the scissor
     BindPipeline();
-    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, loc_proj, &proj_vram);
-    state_valid = false;
-    scissor_key[0] = -1;
+    OpenTarget();
 }
 
 // The blocks of each place that were decoded since the GPU last had a frame.
@@ -605,6 +650,9 @@ static C3D_Tex* TexOf(int tex) {
     case TEX_PANEL:
         return &panel_tex;
     default:
+        if (tex <= TEX_LAYER) {
+            return &layers[TEX_LAYER - tex].tex;
+        }
         return &place_tex[tex];
     }
 }
@@ -862,6 +910,9 @@ static void MakeVramProjection(void) {
     proj_vram.r[1].y = 2.0f / (VRAM_H * SUBPX);
     proj_vram.r[1].w = -1.0f;
     proj_vram.r[3].w = 1.0f;
+    proj_layer = proj_vram;
+    proj_layer.r[0].x = 2.0f / (LAYER_TEX_W * SUBPX);
+    proj_layer.r[1].y = 2.0f / (LAYER_TEX_H * SUBPX);
     // the screens' targets are 240x400 and 240x320 and rotated: x and y in
     // screen pixels, y = 0 at the top
     C3D_Mtx ortho, scale;
@@ -994,6 +1045,15 @@ void Psyz_3dsGpuShutdown(void) {
     }
     if (panel_tex.data) {
         C3D_TexDelete(&panel_tex);
+    }
+    for (int i = 0; i < PSYZ_3DS_LAYERS; i++) {
+        if (layers[i].rt) {
+            C3D_RenderTargetDelete(layers[i].rt);
+            C3D_TexDelete(&layers[i].tex);
+        }
+        free(layers[i].list);
+        free(layers[i].drawn);
+        memset(&layers[i], 0, sizeof(layers[i]));
     }
     C3D_RenderTargetDelete(vram_rt);
     C3D_TexDelete(&vram_tex);
@@ -1409,7 +1469,7 @@ static bool PreparePage(Prim* m) {
     // each: what lies beside goes along, but not from another picture to the
     // one being drawn.
     int ax0 = 0, ay0 = m->page_y, ax1 = VRAM_W - 1, ay1 = m->page_y + 255;
-    if (ClipToArea(&ax0, &ay0, &ax1, &ay1) &&
+    if (!drawing_layer && ClipToArea(&ax0, &ay0, &ax1, &ay1) &&
         !(BlockColumns(ax0, ax1) & columns)) {
         beside &= ~BlockColumns(ax0, ax1);
     }
@@ -1435,7 +1495,9 @@ static int BeginPrim(Prim* m, DrawState passes[2]) {
     if (!ClipToArea(&x0, &y0, &x1, &y1)) {
         return 0;
     }
-    UploadStale(x0, y0, x1, y1);
+    if (!drawing_layer) {
+        UploadStale(x0, y0, x1, y1);
+    }
     DrawState s = {0};
     s.tex = TEX_NONE;
     s.blend = m->semi ? (u8)BlendOf(m->tpage >> 5) : BLEND_NONE;
@@ -1487,7 +1549,9 @@ static int BeginPrim(Prim* m, DrawState passes[2]) {
     }
     passes[0] = s;
     ApplyScissor();
-    NoteGpuBlocks(x0, y0, x1, y1);
+    if (!drawing_layer) {
+        NoteGpuBlocks(x0, y0, x1, y1);
+    }
     return n;
 }
 
@@ -1709,7 +1773,7 @@ static void NoteCpuWrite(int x, int y, int w, int h);
 // Returns false when it is one for the GPU.
 static bool DrawOnShadow(const PVert* o, int w, int h, bool semi) {
     int x0 = o->x, y0 = o->y, x1 = o->x + w - 1, y1 = o->y + h - 1;
-    if (w * h > MAX_CPU_PIXELS || mask_check ||
+    if (w * h > MAX_CPU_PIXELS || mask_check || drawing_layer ||
         !ClipToArea(&x0, &y0, &x1, &y1)) {
         return false;
     }
@@ -1984,6 +2048,66 @@ static int PushRect(u_long* words, int max_len, int code) {
     return at;
 }
 
+// How many words the primitive has.
+static int PrimWords(int code, int max_len) {
+    const bool textured = (code & TEXTURED) != 0;
+    const bool gouraud = (code & GOURAUD) != 0;
+    int words;
+    if ((code & 0x60) == 0x60) {
+        words = 2 + textured + ((code & 0x18) == 0);
+    } else if ((code & 0x60) == 0x40) {
+        const int points = MAX((code >> 2 & 3) + 1, 2);
+        words = 1 + points + (points - 1) * gouraud + ((code & 0xC) != 0);
+    } else {
+        const int points = code & EXTRA_VERTEX ? 4 : 3;
+        words = 1 + points * (1 + textured) + (points - 1) * gouraud;
+    }
+    return MIN(words, max_len);
+}
+
+// Room for n more words in the list, or false.
+static bool GrowList(Layer* l, int n) {
+    if (l->used + n <= l->room) {
+        return true;
+    }
+    const int room = l->room ? l->room * 2 : LAYER_LIST_FIRST;
+    u32* list =
+        room <= LAYER_LIST_MAX ? realloc(l->list, (size_t)room * 4) : NULL;
+    if (!list) {
+        LOG_ONCE("no memory for all of a layer's primitives");
+        return false;
+    }
+    l->list = list;
+    l->room = room;
+    return true;
+}
+
+#define STATE_WORDS LEN(taking.state)
+#define PACK_XY(x, y) (((u32)(x) & 0xFFFF) | (u32)(y) << 16)
+
+// Keeps the primitive for the layer. In front of it goes the state it is drawn
+// with, when that has changed: a word 0, which is no primitive, and then it.
+// The draw area moves with the drawing offset, which a layer doesn't have.
+static int TakePrim(const u_long* packet, int max_len, int code) {
+    Layer* l = taking.layer;
+    const int n = PrimWords(code, max_len);
+    const u32 state[STATE_WORDS] = {cur_tpage | (u32)env_dither << 16, twin,
+                                    PACK_XY(area_x0 - off_x, area_y0 - off_y),
+                                    PACK_XY(area_x1 - off_x, area_y1 - off_y)};
+    if (!GrowList(l, 1 + (int)STATE_WORDS + n)) {
+        return n;
+    }
+    if (!l->used || memcmp(state, taking.state, sizeof(state))) {
+        l->list[l->used++] = 0;
+        memcpy(&l->list[l->used], state, sizeof(state));
+        memcpy(taking.state, state, sizeof(state));
+        l->used += STATE_WORDS;
+    }
+    memcpy(&l->list[l->used], packet, (size_t)n * sizeof(u32));
+    l->used += n;
+    return n;
+}
+
 int Draw_PushPrim(u_long* packets, int max_len) {
     if (max_len <= 0) {
         return 0;
@@ -1992,6 +2116,10 @@ int Draw_PushPrim(u_long* packets, int max_len) {
         return max_len;
     }
     int code = (int)(packets[0] >> 24) & 0xFF;
+    if (taking.layer &&
+        (!taking.from || (packets >= taking.from && packets < taking.to))) {
+        return TakePrim(packets, max_len, code);
+    }
     if ((code & 0x60) == 0x60) {
         return PushRect(packets, max_len, code);
     }
@@ -2415,11 +2543,11 @@ static void DrawOnScreen(C3D_RenderTarget* target, const C3D_Mtx* proj) {
 }
 
 // Fills to on the screen with from of the state's texture, or with black when
-// it has none.
+// it has none. PASS_OPAQUE leaves the pixels whose alpha is 0 as they are.
 static void DrawQuad(const DrawState* s, Area from, Area to) {
     static const u8 corners[6] = {0, 1, 2, 1, 3, 2};
     ApplyState(s);
-    if (s->tex != TEX_NONE) {
+    if (s->tex != TEX_NONE && s->pass == PASS_ALL) {
         // the colour is the texel as is: alpha (the mask bit) must not show
         C3D_TexEnv* env = C3D_GetTexEnv(0);
         C3D_TexEnvSrc(env, C3D_Alpha, GPU_CONSTANT, 0, 0);
@@ -2498,6 +2626,15 @@ static void PresentBottom(bool rgb24) {
     DrawQuad(&s, all, all);
     if (display && display_enabled) {
         DrawDisplay(rgb24, lower_area);
+    }
+    for (int i = 0; i < PSYZ_3DS_LAYERS; i++) {
+        const Layer* l = &layers[i];
+        if (l->shown && l->rt) { // else nothing was drawn to it yet
+            const Area to = {l->x, l->y, BOTTOM_W, BOTTOM_H};
+            s.tex = (s8)(TEX_LAYER - i);
+            s.pass = PASS_OPAQUE;
+            DrawQuad(&s, all, to);
+        }
     }
     lower_dirty = false;
 }
@@ -2794,6 +2931,160 @@ int Psyz_3dsDrawUpper(
     upper_area = (Area){x, y, w, h};
     upper_dirty = true;
     return 0;
+}
+
+// ===== layers =====
+
+static GpuState SaveGpuState(void) {
+    return (
+        GpuState){cur_tpage, env_dither, twin,  area_x0,  area_y0,   area_x1,
+                  area_y1,   off_x,      off_y, mask_set, mask_check};
+}
+
+static void LoadGpuState(const GpuState* s) {
+    cur_tpage = s->tpage;
+    env_dither = s->dither;
+    twin = s->twin;
+    area_x0 = s->area_x0;
+    area_y0 = s->area_y0;
+    area_x1 = s->area_x1;
+    area_y1 = s->area_y1;
+    off_x = s->off_x;
+    off_y = s->off_y;
+    mask_set = s->mask_set;
+    mask_check = s->mask_check;
+}
+
+// The state words of TakePrim.
+static void LoadTakenState(const u32* state) {
+    cur_tpage = (u16)state[0];
+    env_dither = state[0] >> 16 & 1;
+    twin = state[1];
+    area_x0 = MAX((s16)state[2], 0);
+    area_y0 = MAX((s16)(state[2] >> 16), 0);
+    area_x1 = MIN((s16)state[3], BOTTOM_W - 1);
+    area_y1 = MIN((s16)(state[3] >> 16), BOTTOM_H - 1);
+}
+
+static bool InitLayer(Layer* l) {
+    if (l->rt) {
+        return true;
+    }
+    if (!InitBottom()) {
+        return false;
+    }
+    if (C3D_TexInitVRAM(&l->tex, LAYER_TEX_W, LAYER_TEX_H, GPU_RGBA5551)) {
+        l->rt = C3D_RenderTargetCreateFromTex(&l->tex, GPU_TEXFACE_2D, 0, -1);
+        if (!l->rt) {
+            C3D_TexDelete(&l->tex);
+        }
+    }
+    if (!l->rt) {
+        LOG_ONCE("no memory for a layer");
+    }
+    return l->rt != NULL;
+}
+
+static void ClearLayer(void) {
+    static const PVert corners[6] = {
+        {.x = 0, .y = 0},
+        {.x = LAYER_TEX_W, .y = 0},
+        {.x = 0, .y = LAYER_TEX_H},
+        {.x = LAYER_TEX_W, .y = 0},
+        {.x = LAYER_TEX_W, .y = LAYER_TEX_H},
+        {.x = 0, .y = LAYER_TEX_H},
+    };
+    const DrawState s = {.tex = TEX_NONE};
+    Reserve(6);
+    ApplyState(&s);
+    for (int i = 0; i < 6; i++) {
+        varena[vused++] = MakeVtx(&corners[i], false, 0);
+    }
+    FlushBatch();
+}
+
+static void DrawLayer(Layer* l) {
+    const GpuState before = SaveGpuState();
+    BeginFrame();
+    FlushBatch();
+    drawing_layer = l;
+    OpenTarget();
+    ClearLayer();
+    off_x = off_y = 0;
+    mask_set = true; // the alpha that says that a pixel is there
+    mask_check = false;
+    for (int at = 0; at < l->drawn_used;) {
+        u_long* words = (u_long*)&l->drawn[at];
+        if (words[0]) {
+            at += Draw_PushPrim(words, l->drawn_used - at);
+        } else {
+            LoadTakenState(&l->drawn[at + 1]);
+            at += 1 + (int)STATE_WORDS;
+        }
+    }
+    FlushBatch();
+    drawing_layer = NULL;
+    BeginFrame();
+    OpenTarget();
+    LoadGpuState(&before);
+}
+
+int Psyz_3dsBeginLayer(int layer, const void* from, const void* to) {
+    if (layer < 0 || layer >= PSYZ_3DS_LAYERS || taking.layer ||
+        !InitLayer(&layers[layer])) {
+        return -1;
+    }
+    taking.layer = &layers[layer];
+    taking.layer->used = 0;
+    taking.from = from;
+    taking.to = to;
+    if (!from) {
+        const GpuState whole = {
+            .area_x1 = BOTTOM_W - 1, .area_y1 = BOTTOM_H - 1};
+        taking.before = SaveGpuState();
+        LoadGpuState(&whole);
+    }
+    return 0;
+}
+
+int Psyz_3dsEndLayer(void) {
+    Layer* l = taking.layer;
+    if (!l) {
+        return 0;
+    }
+    taking.layer = NULL;
+    if (!taking.from) {
+        LoadGpuState(&taking.before);
+    }
+    if (l->used == l->drawn_used &&
+        (!l->used ||
+         !memcmp(l->list, l->drawn, (size_t)l->used * sizeof(u32)))) {
+        return 0;
+    }
+    u32* list = l->list;
+    const int room = l->room;
+    l->list = l->drawn;
+    l->room = l->drawn_room;
+    l->drawn = list;
+    l->drawn_room = room;
+    l->drawn_used = l->used;
+    DrawLayer(l);
+    lower_dirty |= l->shown;
+    return 1;
+}
+
+void Psyz_3dsShowLayer(int layer, int on, int x, int y) {
+    if (layer < 0 || layer >= PSYZ_3DS_LAYERS) {
+        return;
+    }
+    Layer* l = &layers[layer];
+    const bool shown = on != 0;
+    if (shown != l->shown || (shown && (x != l->x || y != l->y))) {
+        l->shown = shown;
+        l->x = x;
+        l->y = y;
+        lower_dirty = true;
+    }
 }
 
 void Psyz_3dsGpuResumed(void) { lower_dirty = true; }
