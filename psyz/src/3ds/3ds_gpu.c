@@ -2751,6 +2751,7 @@ void Psyz_3dsHoldUpperScreen(int on) {
     if (hold_top && !top_held) {
         top_held = true;
         top_dimmed = false;
+        upper_dirty = false;
     }
 }
 
