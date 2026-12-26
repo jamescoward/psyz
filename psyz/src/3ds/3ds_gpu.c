@@ -219,6 +219,12 @@ static bool lower_dirty; // the panel isn't on the bottom screen as it is now
 // The top screen keeps its last picture, at half brightness once dimmed: while
 // the program wants it, and then until the display is enabled.
 static bool hold_top, top_held, top_dimmed;
+// What Psyz_3dsDrawUpper has drawn over that. Its pixels are in the part of
+// panel_tex that the bottom screen has no use for.
+#define UPPER_X BOTTOM_W
+#define UPPER_MAX_W 192
+static Area upper_area;
+static bool upper_dirty; // it isn't on the top screen yet
 
 // ===== instrumentation =====
 
@@ -2457,6 +2463,15 @@ static void PresentTop(bool rgb24) {
             DrawQuad(&s, all, all);
             top_dimmed = true;
         }
+        if (upper_dirty) {
+            const Area from = {UPPER_X, 0, upper_area.w, upper_area.h};
+            DrawState s = {0};
+            s.tex = TEX_PANEL;
+            s.raw = true;
+            s.pass = PASS_ALL;
+            DrawQuad(&s, from, upper_area);
+            upper_dirty = false;
+        }
         return;
     }
     FlushBatch();
@@ -2743,12 +2758,9 @@ void Psyz_3dsSetLowerArea(int x, int y, int w, int h) {
     lower_area = (Area){x, y, w, h};
 }
 
-int Psyz_3dsLoadPanel(
+// Copies pixels to a part of panel_tex.
+static void LoadPanelTex(
     int x, int y, int w, int h, const unsigned short* pixels) {
-    if (x < 0 || y < 0 || x + w > BOTTOM_W || y + h > BOTTOM_H ||
-        !InitBottom()) {
-        return -1;
-    }
     BeginFrame(); // the GPU may still draw the last frame from this texture
     u16* dst = panel_tex.data;
     for (int j = y; j < y + h; j++) {
@@ -2758,7 +2770,28 @@ int Psyz_3dsLoadPanel(
         }
     }
     FlushCache(dst, panel_tex.size);
+}
+
+int Psyz_3dsLoadPanel(
+    int x, int y, int w, int h, const unsigned short* pixels) {
+    if (x < 0 || y < 0 || x + w > BOTTOM_W || y + h > BOTTOM_H ||
+        !InitBottom()) {
+        return -1;
+    }
+    LoadPanelTex(x, y, w, h, pixels);
     lower_dirty = true;
+    return 0;
+}
+
+int Psyz_3dsDrawUpper(
+    int x, int y, int w, int h, const unsigned short* pixels) {
+    if (x < 0 || y < 0 || x + w > TOP_W || y + h > TOP_H || w > UPPER_MAX_W ||
+        !top_held || !InitBottom()) {
+        return -1;
+    }
+    LoadPanelTex(UPPER_X, 0, w, h, pixels);
+    upper_area = (Area){x, y, w, h};
+    upper_dirty = true;
     return 0;
 }
 

@@ -343,7 +343,7 @@ typedef enum {
  * The upper screen always shows the PS1's display, unless
  * Psyz_3dsHoldUpperScreen is on.
  *
- * Only the 3DS backend has this function and the four after it.
+ * Only the 3DS backend has this function and the five after it.
  *
  * @param mode The new mode
  * @return 0 on success, -1 if there is no memory for it
@@ -380,6 +380,22 @@ void Psyz_3dsSetLowerArea(int x, int y, int w, int h);
  * memory for it
  */
 int Psyz_3dsLoadPanel(int x, int y, int w, int h, const unsigned short* pixels);
+
+/**
+ * @brief Draw a picture over the one that Psyz_3dsHoldUpperScreen keeps
+ *
+ * It stays there until the upper screen shows the PS1's display again, or
+ * another picture is drawn over it. It takes a while, like Psyz_3dsLoadPanel.
+ *
+ * @param x Left edge, on the 400x240 screen
+ * @param y Top edge
+ * @param w Width, at most 192
+ * @param h Height
+ * @param pixels Its pixels, row by row, in the PS1's 15-bit format
+ * @return 0 on success, -1 if the picture is too large or outside the screen,
+ * the upper screen isn't kept, or there is no memory for it
+ */
+int Psyz_3dsDrawUpper(int x, int y, int w, int h, const unsigned short* pixels);
 
 /**
  * @brief Write the log and the statistics to memory, not to the lower screen
