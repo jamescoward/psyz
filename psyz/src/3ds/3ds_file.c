@@ -256,25 +256,27 @@ int psyz_open(const char* devname, int flag) {
         return open_card_fd(
             open(path, oflag | O_TRUNC, 0644), devname, flag); // as creat()
     } else {
-        struct stat st;
-        if (stat(path, &st) != 0 && RomfsPath(path, sizeof(path))) {
+        // A lookup on the SD card takes as long as an open, so open first and
+        // ask what is wrong only after that failed.
+        int fd = open(path, oflag);
+        if (fd < 0 && RomfsPath(path, sizeof(path))) {
             DEBUGF("'%s' read from the romfs", devname);
+            fd = open(path, oflag);
         }
-        if (stat(path, &st) != 0) {
-            WARNF("path '%s' mapped from '%s' not found", path, devname);
-            return -1;
-        }
-        if (!(st.st_mode & S_IFREG)) {
-            if (st.st_mode & S_IFDIR) {
+        if (fd < 0) {
+            struct stat st;
+            if (stat(path, &st) != 0) {
+                WARNF("path '%s' mapped from '%s' not found", path, devname);
+            } else if (st.st_mode & S_IFDIR) {
                 WARNF(
                     "path '%s' mapped from '%s' is a directory", path, devname);
             } else {
-                WARNF("path '%s' mapped from '%s' is not a regular file", path,
+                WARNF("path '%s' mapped from '%s' can't be opened", path,
                       devname);
             }
             return -1;
         }
-        return open_card_fd(open(path, oflag), devname, flag);
+        return open_card_fd(fd, devname, flag);
     }
 }
 int psyz_close(int fd) {
