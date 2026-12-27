@@ -481,6 +481,25 @@ void Psyz_3dsShowLayer(int layer, int on, int x, int y);
  */
 int Psyz_3dsShowLayerAbove(int layer, int x, int y);
 
+/**
+ * @brief Draw a picture over the layer that Psyz_3dsShowLayerAbove shows
+ *
+ * For something that changes often in front of a layer that doesn't, and that
+ * the program has drawn itself. What is below shows through where a pixel is 0.
+ * It shows only while there is such a layer, and its pixels share memory with
+ * Psyz_3dsDrawUpper's, so a program uses one of the two at a time.
+ *
+ * @param x Left edge, on the 400x240 screen
+ * @param y Top edge
+ * @param w Width, at most 192
+ * @param h Height
+ * @param pixels Its pixels, row by row, in the PS1's 15-bit format, all but
+ * those that are 0 with the STP bit; or NULL to take the picture away
+ * @return 0 on success, -1 if the picture is too large or outside the screen,
+ * or there is no memory for it
+ */
+int Psyz_3dsDrawAbove(int x, int y, int w, int h, const unsigned short* pixels);
+
 #ifdef __cplusplus
 }
 #endif
