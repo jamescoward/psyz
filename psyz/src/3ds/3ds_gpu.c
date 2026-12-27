@@ -232,6 +232,8 @@ static bool upper_dirty; // it isn't on the top screen yet
 // rotated, and in its lower left part.
 static int above = -1, above_x, above_y;
 static bool above_dirty; // the top screen doesn't show it as it is now
+static Area above_area;  // of Psyz_3dsDrawAbove's picture, which has no size
+                         // without one. It is where upper_area's pixels are
 static C3D_Tex held_tex; // made on first use
 static bool held_copied; // it has the picture that is kept now
 #define HELD_W 256
@@ -2673,6 +2675,14 @@ static void PresentTop(bool rgb24) {
                 s.pass = PASS_OPAQUE;
                 DrawQuad(&s, from, to);
             }
+            if (above >= 0 && above_area.w) {
+                const Area from = {UPPER_X, 0, above_area.w, above_area.h};
+                DrawState s = {0};
+                s.tex = TEX_PANEL;
+                s.raw = true;
+                s.pass = PASS_OPAQUE;
+                DrawQuad(&s, from, above_area);
+            }
             above_dirty = false;
         }
         return;
@@ -3184,6 +3194,23 @@ int Psyz_3dsShowLayerAbove(int layer, int x, int y) {
     above = layer;
     above_x = x;
     above_y = y;
+    return 0;
+}
+
+int Psyz_3dsDrawAbove(
+    int x, int y, int w, int h, const unsigned short* pixels) {
+    if (!pixels) {
+        above_dirty |= above_area.w != 0;
+        above_area = (Area){0};
+        return 0;
+    }
+    if (x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > TOP_W || y + h > TOP_H ||
+        w > UPPER_MAX_W || !InitBottom()) {
+        return -1;
+    }
+    LoadPanelTex(UPPER_X, 0, w, h, pixels);
+    above_area = (Area){x, y, w, h};
+    above_dirty = true;
     return 0;
 }
 
