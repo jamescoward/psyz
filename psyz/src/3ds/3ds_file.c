@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 // New 3DS file I/O and memory card directories, from src/platform/plat_unix.c.
 // newlib on libctru gives POSIX files on sdmc:/ and romfs:/, so this is the
-// Unix layer with two changes:
+// Unix layer with three changes:
 // * a relative path missing from the data folder (see SetDataDir in
 //   3ds_os.c) is looked up in the .3dsx's romfs, so a title can ship its
 //   read-only data inside the .3dsx;
+// * a file's size in a directory comes with the directory, since looking each
+//   file up on the SD card takes as long as opening it;
 // * ioctl is not available.
 #define _DEFAULT_SOURCE // solves DT_REG undeclared
+#include "3ds_ctru.h"
 #include <psyz.h>
 #include <psyz/log.h>
 #include <stdbool.h>
@@ -19,51 +22,89 @@
 #include <romio.h>
 #include "../internal.h"
 
-static void populate_entry(
-    const char* baseDir, struct DIRENTRY* dst, struct dirent* src) {
-    char buf[512];
-    struct stat fileStat = {0};
-    strncpy(buf, baseDir, sizeof(buf));
-    if (!Psyz_JoinPath(buf, src->d_name, sizeof(buf))) {
-        ERRORF("failed to join '%s' and '%s': strings are too large", baseDir,
-               src->d_name);
-        return;
-    }
-    if (stat(buf, &fileStat) != 0) {
-        ERRORF("failed to stat '%s'", buf);
-        return;
-    }
+typedef struct {
+    char name[256];
+    int size;
+} FoundFile;
 
-    // TODO: files bigger than 2GB should be excluded due to .size being an int
-
+static void populate_entry(struct DIRENTRY* dst, const FoundFile* src) {
     // TODO: names longer than 20 characters are not supported
-    if (strlen(src->d_name) >= sizeof(dst->name) - 1) {
-        WARNF("dir name '%s' will be truncated", src->d_name);
+    if (strlen(src->name) >= sizeof(dst->name) - 1) {
+        WARNF("dir name '%s' will be truncated", src->name);
     }
-    strncpy(dst->name, src->d_name, sizeof(dst->name) - 1);
+    strncpy(dst->name, src->name, sizeof(dst->name) - 1);
     dst->name[sizeof(dst->name) - 1] = '\0';
     dst->attr = 0x10 | 0x40; // not sure what this is
-    dst->size = (int)fileStat.st_size;
+    dst->size = src->size;
     dst->next = NULL;
     dst->system[0] = 0;
 }
 
 typedef struct {
     char base_dir[1024];
-    struct dirent** entries;
+    FoundFile* entries;
     int entry_count;
     int current_index;
 } DIRENTRY_RESERVED;
 static DIRENTRY_RESERVED singleton_dir = {0};
 
-static int filter_regular_files(const struct dirent* entry) {
-    if (entry->d_name[0] == '.') {
-        return 0;
+static int compare_names(const void* a, const void* b) {
+    return strcmp(((const FoundFile*)a)->name, ((const FoundFile*)b)->name);
+}
+
+// The size of the file readdir has just returned.
+static int found_size(DIR* dir, const char* base_dir, const char* name) {
+    char path[512];
+    struct stat st = {0};
+    // what libctru keeps for a directory on the SD card. The romfs has its own
+    const archive_dir_t* found = dir->dirData->dirStruct;
+    if (found->magic == ARCHIVE_DIRITER_MAGIC && found->index >= 0 &&
+        (size_t)found->index < found->size) {
+        // TODO: files bigger than 2GB should be excluded due to .size being an
+        // int
+        return (int)found->entry_data[found->index].fileSize;
     }
-    if (entry->d_type != DT_REG) {
-        return 0;
+    snprintf(path, sizeof(path), "%s/%s", base_dir, name);
+    if (stat(path, &st) != 0) {
+        ERRORF("failed to stat '%s'", path);
     }
-    return 1;
+    return (int)st.st_size;
+}
+
+// All regular files of a directory in alphabetical order, or NULL.
+static FoundFile* list_files(const char* base_dir, int* count) {
+    FoundFile* files = NULL;
+    struct dirent* entry;
+    int n = 0, room = 0;
+    DIR* dir = opendir(base_dir);
+    *count = 0;
+    if (!dir) {
+        return NULL;
+    }
+    while ((entry = readdir(dir)) != NULL) {
+        if (entry->d_name[0] == '.' || entry->d_type != DT_REG) {
+            continue;
+        }
+        if (n == room) {
+            FoundFile* more = realloc(files, (room + 16) * sizeof(*files));
+            if (!more) {
+                ERRORF("no memory for the files of '%s'", base_dir);
+                break;
+            }
+            files = more;
+            room += 16;
+        }
+        strncpy(files[n].name, entry->d_name, sizeof(files[n].name) - 1);
+        files[n].name[sizeof(files[n].name) - 1] = '\0';
+        files[n].size = found_size(dir, base_dir, entry->d_name);
+        n++;
+    }
+    closedir(dir);
+    if (n) {
+        qsort(files, n, sizeof(*files), compare_names);
+    }
+    *count = n;
+    return files;
 }
 
 static bool is_filesearch_handle_open() {
@@ -71,9 +112,6 @@ static bool is_filesearch_handle_open() {
 }
 static void close_filesearch_handle() {
     if (is_filesearch_handle_open()) {
-        for (int i = 0; i < singleton_dir.entry_count; i++) {
-            free(singleton_dir.entries[i]);
-        }
         free(singleton_dir.entries);
         singleton_dir.base_dir[0] = '\0';
         singleton_dir.entries = NULL;
@@ -91,24 +129,15 @@ static DIRENTRY_RESERVED* open_filesearch_handle(const char* basePath) {
         singleton_dir.base_dir, basePath, sizeof(singleton_dir.base_dir) - 1);
     singleton_dir.base_dir[sizeof(singleton_dir.base_dir) - 1] = '\0';
 
-    // Use scandir to read and sort all entries alphabetically
-    singleton_dir.entry_count =
-        scandir(singleton_dir.base_dir, &singleton_dir.entries,
-                filter_regular_files, alphasort);
-    if (singleton_dir.entry_count < 0) {
-        singleton_dir.entries = NULL;
-        singleton_dir.entry_count = 0;
-        return NULL;
-    }
-    if (singleton_dir.entry_count == 0) {
-        free(singleton_dir.entries);
-        singleton_dir.entries = NULL;
+    singleton_dir.entries =
+        list_files(singleton_dir.base_dir, &singleton_dir.entry_count);
+    if (!singleton_dir.entries) {
         return NULL;
     }
     singleton_dir.current_index = 0;
     return &singleton_dir;
 }
-static struct dirent* read_filesearch_handle() {
+static const FoundFile* read_filesearch_handle() {
     if (!singleton_dir.entries) {
         return NULL;
     }
@@ -116,7 +145,7 @@ static struct dirent* read_filesearch_handle() {
         close_filesearch_handle();
         return NULL;
     }
-    return singleton_dir.entries[singleton_dir.current_index++];
+    return &singleton_dir.entries[singleton_dir.current_index++];
 }
 struct DIRENTRY* my_firstfile(char* dirPath, struct DIRENTRY* firstEntry) {
     char basePath[0x100];
@@ -126,11 +155,11 @@ struct DIRENTRY* my_firstfile(char* dirPath, struct DIRENTRY* firstEntry) {
     if (!handle) {
         return NULL;
     }
-    struct dirent* entry = read_filesearch_handle();
+    const FoundFile* entry = read_filesearch_handle();
     if (!entry) {
         return NULL;
     }
-    populate_entry(handle->base_dir, firstEntry, entry);
+    populate_entry(firstEntry, entry);
     return firstEntry;
 }
 
@@ -138,12 +167,11 @@ struct DIRENTRY* my_nextfile(struct DIRENTRY* outEntry) {
     if (!outEntry) {
         return NULL;
     }
-    struct dirent* entry = read_filesearch_handle();
+    const FoundFile* entry = read_filesearch_handle();
     if (!entry) {
         return NULL;
     }
-    DIRENTRY_RESERVED* handle = &singleton_dir;
-    populate_entry(handle->base_dir, outEntry, entry);
+    populate_entry(outEntry, entry);
     return outEntry;
 }
 
