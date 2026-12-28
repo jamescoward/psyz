@@ -411,7 +411,7 @@ void Psyz_3dsSetLogBuffer(unsigned short* pixels);
 
 /** Pictures that go over the panel on the lower screen, the last one on top, or
  * over what the upper one keeps */
-#define PSYZ_3DS_LAYERS 3
+#define PSYZ_3DS_LAYERS 4
 
 /**
  * @brief Send primitives to a layer, and not to VRAM
@@ -435,6 +435,17 @@ void Psyz_3dsSetLogBuffer(unsigned short* pixels);
  * @return 0 on success, -1 if there is no memory for it or a layer is open
  */
 int Psyz_3dsBeginLayer(int layer, const void* from, const void* to);
+
+/**
+ * @brief Draw to a layer at once, until Psyz_3dsEndLayer
+ *
+ * Like Psyz_3dsBeginLayer without a range, but the primitives aren't kept to
+ * see whether they are the same as before. For a picture that never is.
+ *
+ * @param layer 0 to PSYZ_3DS_LAYERS - 1
+ * @return 0 on success, -1 if there is no memory for it or a layer is open
+ */
+int Psyz_3dsBeginLayerOnce(int layer);
 
 /**
  * @brief End what Psyz_3dsBeginLayer began
@@ -480,6 +491,19 @@ void Psyz_3dsShowLayer(int layer, int on, int x, int y);
  * kept, or there is no memory for it
  */
 int Psyz_3dsShowLayerAbove(int layer, int x, int y);
+
+/**
+ * @brief Show a layer on the upper screen in place of the PS1's display area
+ *
+ * For a picture of the program's own between two of the game's. As much of the
+ * layer shows, from its corner on, as the display area is large, and in the
+ * same place. It has no effect while the upper screen keeps its picture
+ * (Psyz_3dsHoldUpperScreen), or the display is off.
+ *
+ * @param layer The layer, or -1 for the display area again
+ * @return 0 on success, -1 if there is no such layer
+ */
+int Psyz_3dsShowLayerInstead(int layer);
 
 /**
  * @brief Draw a picture over the layer that Psyz_3dsShowLayerAbove shows

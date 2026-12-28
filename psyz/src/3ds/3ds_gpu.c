@@ -236,6 +236,7 @@ static Area above_area;  // of Psyz_3dsDrawAbove's picture, which has no size
                          // without one. It is where upper_area's pixels are
 static C3D_Tex held_tex; // made on first use
 static bool held_copied; // it has the picture that is kept now
+static int instead = -1; // the layer shown in place of the display area, or -1
 #define HELD_W 256
 #define HELD_H 512
 
@@ -275,6 +276,7 @@ static struct {
     const u_long *from, *to; // which packets it takes, or NULL for all
     u32 state[4];            // what the last primitive taken was drawn with
     GpuState before;         // the game's, when it takes all
+    bool at_once;            // Psyz_3dsBeginLayerOnce: nothing is taken
 } taking;
 
 // ===== instrumentation =====
@@ -2693,7 +2695,17 @@ static void PresentTop(bool rgb24) {
     if (display_enabled) {
         Area to;
         PresentRect(&to.x, &to.y, &to.w, &to.h);
-        DrawDisplay(rgb24, to);
+        if (instead >= 0 && layers[instead].rt) {
+            const Area from = {0, 0, game_w, ShownLines()};
+            DrawState s = {0};
+            s.tex = (s8)(TEX_LAYER - instead);
+            s.raw = true;
+            s.pass = PASS_ALL;
+            s.linear = to.w != from.w || to.h != from.h;
+            DrawQuad(&s, from, to);
+        } else {
+            DrawDisplay(rgb24, to);
+        }
     }
 }
 
@@ -3116,9 +3128,28 @@ static void DrawLayer(Layer* l) {
     LoadGpuState(&before);
 }
 
+int Psyz_3dsBeginLayerOnce(int layer) {
+    if (layer < 0 || layer >= PSYZ_3DS_LAYERS || taking.layer ||
+        taking.at_once || !InitLayer(&layers[layer])) {
+        return -1;
+    }
+    const GpuState whole = {
+        .area_x1 = TOP_W - 1, .area_y1 = TOP_H - 1, .mask_set = true};
+    taking.at_once = true;
+    taking.before = SaveGpuState();
+    BeginFrame();
+    FlushBatch();
+    drawing_layer = &layers[layer];
+    drawing_layer->stale = true; // the kept list isn't what it shows
+    OpenTarget();
+    ClearLayer();
+    LoadGpuState(&whole);
+    return 0;
+}
+
 int Psyz_3dsBeginLayer(int layer, const void* from, const void* to) {
     if (layer < 0 || layer >= PSYZ_3DS_LAYERS || taking.layer ||
-        !InitLayer(&layers[layer])) {
+        taking.at_once || !InitLayer(&layers[layer])) {
         return -1;
     }
     taking.layer = &layers[layer];
@@ -3135,6 +3166,17 @@ int Psyz_3dsBeginLayer(int layer, const void* from, const void* to) {
 
 int Psyz_3dsEndLayer(void) {
     Layer* l = taking.layer;
+    if (taking.at_once) {
+        FlushBatch();
+        lower_dirty |= drawing_layer->shown;
+        above_dirty |= above == drawing_layer - layers;
+        drawing_layer = NULL;
+        BeginFrame();
+        OpenTarget();
+        LoadGpuState(&taking.before);
+        taking.at_once = false;
+        return 1;
+    }
     if (!l) {
         return 0;
     }
@@ -3194,6 +3236,14 @@ int Psyz_3dsShowLayerAbove(int layer, int x, int y) {
     above = layer;
     above_x = x;
     above_y = y;
+    return 0;
+}
+
+int Psyz_3dsShowLayerInstead(int layer) {
+    if (layer < -1 || layer >= PSYZ_3DS_LAYERS) {
+        return -1;
+    }
+    instead = layer;
     return 0;
 }
 
