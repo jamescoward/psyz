@@ -90,6 +90,10 @@ when they differ from the ones that it shows. A layer takes 256 KB of video
 memory, from the first use on. `Psyz_3dsShowLayerAbove` shows one on the top
 screen, over the picture that is kept there, with 512 KB more for a copy of that
 picture.
+`Psyz_3dsShowLayerInstead` shows one there in place of the display area, for a
+picture of the program's own between two of the game's. `Psyz_3dsBeginLayerOnce`
+draws to a layer at once and keeps nothing, for such a picture that is never the
+same twice.
 
 **HOME and sleep.** HOME opens the HOME Menu at the game's next VSync; closing
 the program from there ends it. While the HOME Menu is open or the console
