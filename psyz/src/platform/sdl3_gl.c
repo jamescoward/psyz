@@ -2021,3 +2021,15 @@ void Draw_FlushBuffer(void) {
 }
 
 int Psyz_VideoSetSoftwareRenderer(int on) { return on ? -1 : 0; }
+
+int Psyz_WideSetFrame(int index, int x, int y, int w, int h) { return -1; }
+
+void Psyz_WideSetHook(PsyzWideHook hook) {}
+
+void Psyz_WidePrim(const u_long* words, int len) {}
+
+int Psyz_WideQuads(int from, const PsyzWideVertex* v, int quads, int how) {
+    return -1;
+}
+
+unsigned char* Psyz_WideAllocCaptured(int index) { return NULL; }

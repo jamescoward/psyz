@@ -19,6 +19,9 @@
 // don't need one: MoveImage of drawn pixels, and 15-bit pages that were drawn
 // into, which are sampled from a copy of the render target (page_tex).
 //
+// A wide frame (Psyz_WideSetFrame) isn't drawn in VRAM but in a larger picture
+// of its own, whose middle is copied to VRAM when something reads it there.
+//
 // At VSync the PS1 display area is scaled onto the top screen, or onto the
 // bottom one (Psyz_3dsSetLowerScreen).
 //
@@ -99,6 +102,10 @@ enum {
     TEX_HELD = -8,   // held_tex (presenting)
     TEX_LAYER = -9,  // the first of the layers (presenting), then downwards
     TEX_SIDES = -20, // the first of sides_tex, then downwards
+    TEX_WIDE = -30,  // the first wide frame's picture, then downwards: its
+                     // pixels as they are
+    TEX_WIDE_PAGE = -40, // the same, sampled as a 15-bit page. After the last
+                         // one comes wide_copy
 };
 enum {
     BLEND_NONE = 0,
@@ -272,9 +279,43 @@ typedef struct {
     bool shown;
     bool stale; // to be drawn, whatever its primitives
     int x, y;   // where, on the bottom screen, which shows 320 pixels of it
+    int wide_w, wide_h; // it is wide: the frame in its middle, or 0
 } Layer;
 static Layer layers[PSYZ_3DS_LAYERS];
 static Layer* drawing_layer; // draws go there and not to VRAM
+// What the GPU has as its target: a layer, NULL for VRAM, or elsewhere.
+static Layer* open_target;
+static Layer elsewhere; // a screen, or a texture of the sides
+
+// A frame of VRAM that is drawn as the middle of a larger picture
+// (Psyz_WideSetFrame), which nothing but the GPU has.
+typedef struct {
+    Area frame; // w: 0 for none
+    Layer layer;
+    // The 16x16 blocks of the frame that were drawn there since VRAM had them:
+    // one word for each row of them.
+    u32 ahead[PSYZ_WIDE_H / TC_VBLOCK];
+    bool any_ahead;
+} Wide;
+static Wide wide[PSYZ_WIDE_FRAMES];
+static int n_wide; // that have a frame
+static PsyzWideHook wide_hook;
+static PsyzWideDraw wide_draw;
+// A copy of one of the pictures, for when it is drawn to itself, and which
+// 16x16 blocks of it are up to date.
+static C3D_Tex wide_copy; // made on first use
+static int wide_copy_of = -1;
+static u32 wide_copied[PSYZ_WIDE_H / TC_VBLOCK];
+
+// Where primitives go, worked out again when something about it has changed.
+static struct {
+    bool known;
+    int x0, y0, x1, y1; // the draw area in the target, inclusive
+    int off_x, off_y;   // the drawing offset there
+    Layer* layer;       // the target, NULL for VRAM
+    int wide;           // whose picture that is, or -1
+    bool hooked;        // wide_hook sees them, with wide_draw
+} aim;
 
 // The PS1 GPU's state that a program's display list may leave behind.
 typedef struct {
@@ -322,7 +363,7 @@ static u32 stats_window_frames;
 
 // ===== frame and batch management =====
 
-static void ApplyScissor(void);
+static void ApplyScissor(int x0, int y0, int x1, int y1);
 static void ApplyState(const DrawState* s);
 
 // Writes the CPU's cache out to memory before the GPU reads it, with the
@@ -396,14 +437,22 @@ static void BindPipeline(void) {
     C3D_TexBind(1, &dither_tex);
 }
 
-// Draws go to VRAM, or to a layer while one is drawn.
-static void OpenTarget(void) {
+// Has the GPU draw to a layer, or to VRAM with NULL.
+static void OpenTarget(Layer* l) {
     // also resets the viewport and the scissor
-    C3D_FrameDrawOn(drawing_layer ? drawing_layer->rt : vram_rt);
-    C3D_FVUnifMtx4x4(
-        GPU_VERTEX_SHADER, loc_proj, drawing_layer ? &proj_layer : &proj_vram);
+    C3D_FrameDrawOn(l ? l->rt : vram_rt);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, loc_proj, l ? &proj_layer : &proj_vram);
+    open_target = l;
     state_valid = false;
     scissor_key[0] = -1;
+}
+
+// The same, when it doesn't do so already.
+static void UseTarget(Layer* l) {
+    if (l != open_target) {
+        FlushBatch();
+        OpenTarget(l);
+    }
 }
 
 static void BeginFrame(void) {
@@ -421,7 +470,7 @@ static void BeginFrame(void) {
     stage_x = stage_y = 0;
     copies = 0;
     BindPipeline();
-    OpenTarget();
+    OpenTarget(drawing_layer);
 }
 
 // The blocks of each place that were decoded since the GPU last had a frame.
@@ -550,6 +599,8 @@ static bool ClipToVram(int* x0, int* y0, int* x1, int* y1) {
     return *x0 <= *x1 && *y0 <= *y1;
 }
 
+static void SyncWide(int x0, int y0, int x1, int y1);
+
 // Brings the shadow up to date with the GPU in the rectangle's rows of blocks,
 // if it is behind anywhere in the rectangle. The copy takes whole rows anyway,
 // and what is drawn beside these pixels is often wanted next.
@@ -558,6 +609,7 @@ static void Readback(int x, int y, int w, int h) {
     if (!ClipToVram(&x, &y, &x1, &y1)) {
         return;
     }
+    SyncWide(x, y, x1, y1);
     const u64 columns = BlockColumns(x, x1);
     int by0 = y / TC_VBLOCK, by1 = y1 / TC_VBLOCK;
     while (by0 <= by1 && !IsDrawn(by0, columns, y, y1)) {
@@ -605,6 +657,7 @@ static bool RectDirty(int x, int y, int w, int h) {
     if (!ClipToVram(&x, &y, &x1, &y1)) {
         return false;
     }
+    SyncWide(x, y, x1, y1);
     const u64 columns = BlockColumns(x, x1);
     for (int by = y / TC_VBLOCK; by <= y1 / TC_VBLOCK; by++) {
         if (IsDrawn(by, columns, y, y1)) {
@@ -616,10 +669,10 @@ static bool RectDirty(int x, int y, int w, int h) {
 
 // The part of [x0, x1] x [y0, y1] (inclusive) that a draw can change.
 static bool ClipToArea(int* x0, int* y0, int* x1, int* y1) {
-    *x0 = MAX(*x0, area_x0);
-    *y0 = MAX(*y0, area_y0);
-    *x1 = MIN(*x1, area_x1);
-    *y1 = MIN(*y1, area_y1);
+    *x0 = MAX(*x0, aim.x0);
+    *y0 = MAX(*y0, aim.y0);
+    *x1 = MIN(*x1, aim.x1);
+    *y1 = MIN(*y1, aim.y1);
     return ClipToVram(x0, y0, x1, y1);
 }
 
@@ -645,9 +698,12 @@ static void NoteGpuBlocks(int x0, int y0, int x1, int y1) {
 
 // ===== pipeline state =====
 
-static void ApplyScissor(void) {
-    int x0 = CLAMP(area_x0, 0, VRAM_W), y0 = CLAMP(area_y0, 0, VRAM_H);
-    int x1 = CLAMP(area_x1 + 1, 0, VRAM_W), y1 = CLAMP(area_y1 + 1, 0, VRAM_H);
+// The pixels of the target that can be drawn to, inclusive.
+static void ApplyScissor(int x0, int y0, int x1, int y1) {
+    x0 = CLAMP(x0, 0, VRAM_W);
+    y0 = CLAMP(y0, 0, VRAM_H);
+    x1 = CLAMP(x1 + 1, 0, VRAM_W);
+    y1 = CLAMP(y1 + 1, 0, VRAM_H);
     if (scissor_key[0] == x0 && scissor_key[1] == y0 && scissor_key[2] == x1 &&
         scissor_key[3] == y1) {
         return;
@@ -683,6 +739,13 @@ static C3D_Tex* TexOf(int tex) {
     case TEX_HELD:
         return &held_tex;
     default:
+        if (tex <= TEX_WIDE_PAGE) {
+            const int i = TEX_WIDE_PAGE - tex;
+            return i < PSYZ_WIDE_FRAMES ? &wide[i].layer.tex : &wide_copy;
+        }
+        if (tex <= TEX_WIDE) {
+            return &wide[TEX_WIDE - tex].layer.tex;
+        }
         if (tex <= TEX_SIDES) {
             return &sides_tex[TEX_SIDES - tex];
         }
@@ -693,12 +756,17 @@ static C3D_Tex* TexOf(int tex) {
     }
 }
 
+// Whether a texture is one that the GPU drew, sampled as a 15-bit page.
+static inline bool IsDrawnPage(int tex) {
+    return tex == TEX_PAGE || tex <= TEX_WIDE_PAGE;
+}
+
 static void ApplyBlend(const DrawState* s) {
     // the mask check keeps pixels whose destination alpha (mask bit) is set
     const GPU_BLENDFACTOR src =
         s->check_mask ? GPU_ONE_MINUS_DST_ALPHA : GPU_ONE;
     const GPU_BLENDFACTOR keep_a = s->check_mask ? GPU_DST_ALPHA : GPU_ZERO;
-    if (s->tex == TEX_PAGE && s->pass == PASS_NOSTP && !s->set_mask) {
+    if (IsDrawnPage(s->tex) && s->pass == PASS_NOSTP && !s->set_mask) {
         // the alpha that passed the test is not the mask bit, which is 0
         C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO,
                        GPU_ZERO, GPU_ZERO);
@@ -734,7 +802,7 @@ static void ApplyBlend(const DrawState* s) {
 // when the mask bit is forced.
 static void ApplyAlphaTest(const DrawState* s) {
     const int force = s->set_mask ? 0x80 : 0;
-    if (s->tex == TEX_PAGE) {
+    if (IsDrawnPage(s->tex)) {
         C3D_AlphaTest(true, GPU_GREATER, force); // see ApplyPageAlpha
         return;
     }
@@ -797,7 +865,7 @@ static unsigned EnvOf(const DrawState* s) {
     env |= s->set_mask ? ENV_SET_MASK : 0;
     env |= s->blend != BLEND_NONE ? ENV_CUT : 0;
     env |= s->blend == BLEND_QUARTER ? ENV_QUARTER : 0;
-    if (s->tex == TEX_PAGE) {
+    if (IsDrawnPage(s->tex)) {
         env |= ENV_PAGE | (s->pass == PASS_STP ? ENV_PAGE_STP : 0);
     }
     return env;
@@ -913,7 +981,7 @@ static void ApplyState(const DrawState* s) {
     }
     // page_tex works out alpha its own way, for each pass
     const bool page_changed =
-        old && (old->tex == TEX_PAGE || s->tex == TEX_PAGE) &&
+        old && (IsDrawnPage(old->tex) || IsDrawnPage(s->tex)) &&
         (old->tex != s->tex || old->pass != s->pass);
     // Setting the combiners up takes most of the time of a change, and models
     // that glow or fade change the blending for every face. Adding and
@@ -1100,6 +1168,19 @@ void Psyz_3dsGpuShutdown(void) {
         free(layers[i].drawn);
         memset(&layers[i], 0, sizeof(layers[i]));
     }
+    for (int i = 0; i < PSYZ_WIDE_FRAMES; i++) {
+        if (wide[i].layer.rt) {
+            C3D_RenderTargetDelete(wide[i].layer.rt);
+            C3D_TexDelete(&wide[i].layer.tex);
+        }
+        memset(&wide[i], 0, sizeof(wide[i]));
+    }
+    if (wide_copy.data) {
+        C3D_TexDelete(&wide_copy);
+        memset(&wide_copy, 0, sizeof(wide_copy));
+    }
+    n_wide = 0;
+    aim.known = false;
     C3D_RenderTargetDelete(vram_rt);
     C3D_TexDelete(&vram_tex);
     C3D_TexDelete(&page_tex);
@@ -1326,18 +1407,11 @@ static void AllocStage(int n, int* x, int* y) {
     stage_x += n;
 }
 
-// Gets ready for EmitCopy from tex to the render target: a copy, not a draw, so
-// no draw area. masked: the mask settings apply.
-static void BeginCopy(int tex, bool masked) {
-    const int sx0 = area_x0, sy0 = area_y0, sx1 = area_x1, sy1 = area_y1;
-    area_x0 = area_y0 = 0;
-    area_x1 = VRAM_W - 1;
-    area_y1 = VRAM_H - 1;
-    ApplyScissor();
-    area_x0 = sx0;
-    area_y0 = sy0;
-    area_x1 = sx1;
-    area_y1 = sy1;
+// Gets ready for EmitCopy from tex to a layer, or to VRAM with NULL: a copy,
+// not a draw, so no draw area. masked: the mask settings apply.
+static void BeginCopy(Layer* to, int tex, bool masked) {
+    UseTarget(to);
+    ApplyScissor(0, 0, VRAM_W - 1, VRAM_H - 1);
     DrawState s = {0};
     s.tex = (s8)tex;
     s.raw = true;
@@ -1348,7 +1422,7 @@ static void BeginCopy(int tex, bool masked) {
 }
 
 // A copy of [x0, x1) x [y0, y1) from the texture given to BeginCopy, whose
-// texel for VRAM pixel (x, y) is (x + du, y + dv), to the render target.
+// texel for pixel (x, y) is (x + du, y + dv), to the target.
 static void EmitCopy(int x0, int y0, int x1, int y1, int du, int dv) {
     PVert q[4];
     for (int i = 0; i < 4; i++) {
@@ -1387,7 +1461,7 @@ static void UploadBlocks(int bx, int by, int n, int x0, int x1, unsigned rows) {
             Tc_TileFromPs1(dst, src + i, VRAM_W);
         }
     }
-    BeginCopy(TEX_STAGE, false);
+    BeginCopy(NULL, TEX_STAGE, false);
     while (rows) {
         const int first = __builtin_ctz(rows);
         const int end = first + __builtin_ctz(~(rows >> first));
@@ -1427,11 +1501,12 @@ static void UploadStale(int x0, int y0, int x1, int y1) {
     }
 }
 
-// Queues a copy of the w x h pixels at (sx, sy) of the render target to
-// (dx, dy) of a texture of the same size and format, or of the render target
-// itself, between the draws before and after it. All multiples of 8. The
-// render target is up to date there.
-static void GpuCopy(C3D_Tex* to, int sx, int sy, int dx, int dy, int w, int h) {
+// Queues a copy of the w x h pixels at (sx, sy) of a render target's texture to
+// (dx, dy) of a texture of the same size and format, or of the same one,
+// between the draws before and after it. All multiples of 8. VRAM's render
+// target is up to date there.
+static void GpuCopy(const C3D_Tex* from, C3D_Tex* to, int sx, int sy, int dx,
+                    int dy, int w, int h) {
     BeginFrame();
     if (copies == MAX_COPIES) {
         fs.forced_flushes++;
@@ -1443,11 +1518,13 @@ static void GpuCopy(C3D_Tex* to, int sx, int sy, int dx, int dy, int w, int h) {
     // Both are tiled: strips of 8 rows, w / 8 tiles of 128 bytes to copy and
     // the rest to skip in each. The last rows of the image come first.
     const u32 strip = (u32)w / 8 * 128;
-    const u32 dim = GX_BUFFER_DIM(strip >> 4, (VRAM_W / 8 * 128 - strip) >> 4);
-    const u16* src = (const u16*)vram_tex.data +
-                     Tc_TileAt((u32)sx, (u32)(sy + h - 8), VRAM_W, VRAM_H);
-    u16* dst =
-        (u16*)to->data + Tc_TileAt((u32)dx, (u32)(dy + h - 8), VRAM_W, VRAM_H);
+    const u32 dim =
+        GX_BUFFER_DIM(strip >> 4, (from->width / 8 * 128 - strip) >> 4);
+    const u16* src =
+        (const u16*)from->data +
+        Tc_TileAt((u32)sx, (u32)(sy + h - 8), from->width, from->height);
+    u16* dst = (u16*)to->data +
+               Tc_TileAt((u32)dx, (u32)(dy + h - 8), from->width, from->height);
     // Splits the frame's commands here, which also writes out what the GPU
     // still has of the render target in its cache. The copy would split them
     // too, but without flushing the CPU's cache, and EndFrame only flushes the
@@ -1458,6 +1535,154 @@ static void GpuCopy(C3D_Tex* to, int sx, int sy, int dx, int dy, int w, int h) {
                         strip * (u32)h / 8, GX_TRANSFER_RAW_COPY(1));
     // bind the texture again: that drops what the GPU has cached of it
     state_valid = false;
+}
+
+// ===== wide frames: VRAM's side =====
+
+static int WideLeft(const Area* f) { return (PSYZ_WIDE_W - f->w) / 2; }
+static int WideTop(const Area* f) { return (PSYZ_WIDE_H - f->h) / 2; }
+
+// The part of a rectangle of VRAM, [x0, x1) x [y0, y1), that is in a frame,
+// where its picture has it. extend: what ends at the frame's edge goes on to
+// the picture's. Returns false when there is none.
+static bool ToWide(
+    const Area* f, int* x0, int* y0, int* x1, int* y1, bool extend) {
+    const bool left = *x0 <= f->x, right = *x1 >= f->x + f->w;
+    const bool top = *y0 <= f->y, bottom = *y1 >= f->y + f->h;
+    *x0 = (left ? 0 : *x0 - f->x) + WideLeft(f);
+    *y0 = (top ? 0 : *y0 - f->y) + WideTop(f);
+    *x1 = (right ? f->w : *x1 - f->x) + WideLeft(f);
+    *y1 = (bottom ? f->h : *y1 - f->y) + WideTop(f);
+    if (*x0 >= *x1 || *y0 >= *y1) {
+        return false;
+    }
+    if (extend) {
+        *x0 = left ? 0 : *x0;
+        *y0 = top ? 0 : *y0;
+        *x1 = right ? PSYZ_WIDE_W : *x1;
+        *y1 = bottom ? PSYZ_WIDE_H : *y1;
+    }
+    return true;
+}
+
+// Bits of the blocks that hold columns x0 to x1 (inclusive) of a picture.
+static u32 WideColumns(int x0, int x1) {
+    const int bx0 = x0 / TC_VBLOCK, bx1 = x1 / TC_VBLOCK;
+    return (~0u >> (31 - (bx1 - bx0))) << bx0;
+}
+
+// The GPU is about to change [x0, x1] x [y0, y1] (inclusive) of a wide frame's
+// picture. in_vram: VRAM has the same pixels.
+static void NoteWide(int index, int x0, int y0, int x1, int y1, bool in_vram) {
+    Wide* to = &wide[index];
+    const int left = WideLeft(&to->frame), top = WideTop(&to->frame);
+    if (wide_copy_of == index) {
+        const u32 columns = WideColumns(x0, x1);
+        for (int by = y0 / TC_VBLOCK; by <= y1 / TC_VBLOCK; by++) {
+            wide_copied[by] &= ~columns;
+        }
+    }
+    x0 = MAX(x0 - left, 0);
+    y0 = MAX(y0 - top, 0);
+    x1 = MIN(x1 - left, to->frame.w - 1);
+    y1 = MIN(y1 - top, to->frame.h - 1);
+    if (in_vram || x0 > x1 || y0 > y1) {
+        return;
+    }
+    const u32 columns = WideColumns(x0, x1);
+    for (int by = y0 / TC_VBLOCK; by <= y1 / TC_VBLOCK; by++) {
+        to->ahead[by] |= columns;
+    }
+    to->any_ahead = true;
+}
+
+static void NoteWideDraw(int index, int x0, int y0, int x1, int y1) {
+    NoteWide(index, x0, y0, x1, y1, false);
+}
+
+// Brings VRAM up to date with the wide frames between these pixels (inclusive,
+// inside VRAM): the blocks around them that were drawn since.
+static void SyncWide(int x0, int y0, int x1, int y1) {
+    for (int i = 0; n_wide && i < PSYZ_WIDE_FRAMES; i++) {
+        Wide* from = &wide[i];
+        const Area f = from->frame;
+        const int ax0 = MAX(x0 - f.x, 0), ax1 = MIN(x1 - f.x, f.w - 1);
+        const int ay0 = MAX(y0 - f.y, 0), ay1 = MIN(y1 - f.y, f.h - 1);
+        if (!from->any_ahead || ax0 > ax1 || ay0 > ay1) {
+            continue;
+        }
+        const u32 columns = WideColumns(ax0, ax1);
+        for (int by = ay0 / TC_VBLOCK; by <= ay1 / TC_VBLOCK; by++) {
+            while (from->ahead[by] & columns) {
+                // a run of them, and as many rows as have all of it
+                const u32 left = from->ahead[by] & columns;
+                const int bx0 = __builtin_ctz(left);
+                const int n = __builtin_ctz(~(left >> bx0));
+                const u32 taken =
+                    WideColumns(bx0 * TC_VBLOCK, (bx0 + n) * TC_VBLOCK - 1);
+                int end = by;
+                while (end <= ay1 / TC_VBLOCK &&
+                       (from->ahead[end] & taken) == taken) {
+                    from->ahead[end++] &= ~taken;
+                }
+                const int vx0 = f.x + bx0 * TC_VBLOCK;
+                const int vx1 = f.x + MIN((bx0 + n) * TC_VBLOCK, f.w);
+                const int vy0 = f.y + by * TC_VBLOCK;
+                const int vy1 = f.y + MIN(end * TC_VBLOCK, f.h);
+                UploadStale(vx0, vy0, vx1 - 1, vy1 - 1);
+                Reserve(6);
+                BeginCopy(NULL, TEX_WIDE - i, false);
+                EmitCopy(
+                    vx0, vy0, vx1, vy1, WideLeft(&f) - f.x, WideTop(&f) - f.y);
+                NoteGpuBlocks(vx0, vy0, vx1 - 1, vy1 - 1);
+            }
+        }
+        u32 any = 0;
+        for (int by = 0; by < LEN(from->ahead); by++) {
+            any |= from->ahead[by];
+        }
+        from->any_ahead = any != 0;
+    }
+}
+
+// A transfer has written the rectangle of VRAM: the wide frames get it too.
+static void WideTakeRect(int x, int y, int w, int h) {
+    for (int i = 0; n_wide && i < PSYZ_WIDE_FRAMES; i++) {
+        const Area* f = &wide[i].frame;
+        int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+        if (!f->w || !ToWide(f, &x0, &y0, &x1, &y1, false)) {
+            continue;
+        }
+        const int dx = f->x - WideLeft(f), dy = f->y - WideTop(f);
+        UploadStale(x0 + dx, y0 + dy, x1 + dx - 1, y1 + dy - 1);
+        Reserve(6);
+        BeginCopy(&wide[i].layer, TEX_VRAM, false);
+        EmitCopy(x0, y0, x1, y1, dx, dy);
+        NoteWide(i, x0, y0, x1 - 1, y1 - 1, true);
+    }
+}
+
+// Moves a rectangle from a wide frame to the same place in another, with what
+// the picture has beyond the edges that it touches. Returns false when it is
+// something else.
+static bool WideMoveRect(int sx, int sy, int dx, int dy, int w, int h) {
+    for (int i = 0; i < PSYZ_WIDE_FRAMES * PSYZ_WIDE_FRAMES; i++) {
+        const int from = i % PSYZ_WIDE_FRAMES, to = i / PSYZ_WIDE_FRAMES;
+        const Area *a = &wide[from].frame, *b = &wide[to].frame;
+        int x0 = sx, y0 = sy, x1 = sx + w, y1 = sy + h;
+        if (from == to || !a->w || a->w != b->w || a->h != b->h ||
+            sx - a->x != dx - b->x || sy - a->y != dy - b->y || sx < a->x ||
+            sy < a->y || x1 > a->x + a->w || y1 > a->y + a->h) {
+            continue;
+        }
+        ToWide(a, &x0, &y0, &x1, &y1, true);
+        Reserve(6);
+        BeginCopy(&wide[to].layer, TEX_WIDE - from, false);
+        EmitCopy(x0, y0, x1, y1, 0, 0);
+        NoteWideDraw(to, x0, y0, x1 - 1, y1 - 1);
+        return true;
+    }
+    return false;
 }
 
 // What a primitive is, apart from its vertices.
@@ -1473,6 +1698,24 @@ typedef struct {
     bool from_page;
     int page_x, page_y;
 } Prim;
+
+// The texture cache only hears of what VRAM gets: brings that up to date where
+// the primitive's texels and its CLUT are, should they be in a wide frame.
+static void SyncTexture(const Prim* m) {
+    const int depth = m->tpage >> 7 & 3; // 4, 8 or 15 bits
+    const int less = depth == 0 ? 2 : depth == 1 ? 1 : 0;
+    const int x = (m->tpage & 15) * 64, y = (m->tpage >> 4 & 1) * 256;
+    if (twin) {
+        SyncWide(x, y, x + (256 >> less) - 1, y + 255);
+    } else {
+        SyncWide(
+            x + (m->u0 >> less), y + m->v0, x + (m->u1 >> less), y + m->v1);
+    }
+    if (depth < 2) {
+        const int cx = (m->clut & 0x3F) * 16, cy = m->clut >> 6 & 511;
+        SyncWide(cx, cy, cx + (depth ? 255 : 15), cy);
+    }
+}
 
 // Whether the primitive samples a 15-bit page that the GPU drew into. If it
 // does, page_tex gets the pixels.
@@ -1514,7 +1757,7 @@ static bool PreparePage(Prim* m) {
     // each: what lies beside goes along, but not from another picture to the
     // one being drawn.
     int ax0 = 0, ay0 = m->page_y, ax1 = VRAM_W - 1, ay1 = m->page_y + 255;
-    if (!drawing_layer && ClipToArea(&ax0, &ay0, &ax1, &ay1) &&
+    if (!aim.layer && ClipToArea(&ax0, &ay0, &ax1, &ay1) &&
         !(BlockColumns(ax0, ax1) & columns)) {
         beside &= ~BlockColumns(ax0, ax1);
     }
@@ -1525,7 +1768,7 @@ static bool PreparePage(Prim* m) {
     const int px1 = (Tc_HighBit(box) + 1) * TC_VBLOCK;
     const int py0 = by0 * TC_VBLOCK, py1 = (by1 + 1) * TC_VBLOCK;
     UploadStale(px0, py0, px1 - 1, py1 - 1);
-    GpuCopy(&page_tex, px0, py0, px0, py0, px1 - px0, py1 - py0);
+    GpuCopy(&vram_tex, &page_tex, px0, py0, px0, py0, px1 - px0, py1 - py0);
     for (int by = by0; by <= by1; by++) {
         page_ready[by] |= BlockColumns(px0, px1 - 1);
     }
@@ -1540,8 +1783,11 @@ static int BeginPrim(Prim* m, DrawState passes[2]) {
     if (!ClipToArea(&x0, &y0, &x1, &y1)) {
         return 0;
     }
-    if (!drawing_layer) {
+    if (!aim.layer) {
         UploadStale(x0, y0, x1, y1);
+    }
+    if (n_wide && m->textured) {
+        SyncTexture(m);
     }
     DrawState s = {0};
     s.tex = TEX_NONE;
@@ -1556,7 +1802,7 @@ static int BeginPrim(Prim* m, DrawState passes[2]) {
     // slot is not marked as sampled, and could be given away. Flushes inside
     // FindTexture leave a new frame with plenty of room.
     m->from_page = m->textured && PreparePage(m);
-    Reserve(6 * 2);
+    Reserve(6 * 2 * 2); // what CutRight makes of them is twice as many
     if (m->from_page) {
         // both classes, whatever is there: the CPU doesn't know the texels
         s.tex = TEX_PAGE;
@@ -1593,9 +1839,12 @@ static int BeginPrim(Prim* m, DrawState passes[2]) {
         }
     }
     passes[0] = s;
-    ApplyScissor();
-    if (!drawing_layer) {
+    UseTarget(aim.layer);
+    ApplyScissor(aim.x0, aim.y0, aim.x1, aim.y1);
+    if (!aim.layer) {
         NoteGpuBlocks(x0, y0, x1, y1);
+    } else if (aim.wide >= 0) {
+        NoteWideDraw(aim.wide, x0, y0, x1, y1);
     }
     return n;
 }
@@ -1740,6 +1989,58 @@ static inline void EndPrim(const DrawState* passes, int n, int count) {
     }
 }
 
+// The PICA200 drops a triangle whole that has a corner further right than this
+// in the target (seen on a console; Azahar draws it).
+#define MAX_X 1023
+
+// Cuts the count vertices of whole triangles at varena[vused] there, when one
+// goes further, and draws them.
+static void EndPolygon(const DrawState* passes, int n, int count) {
+    Vtx in[6];
+    int at = 0;
+    while (at < count && varena[vused + at].x <= MAX_X * SUBPX) {
+        at++;
+    }
+    if (at == count) {
+        EndPrim(passes, n, count);
+        return;
+    }
+    memcpy(in, &varena[vused], (size_t)count * sizeof(Vtx));
+    for (int t = 0; t < count; t += 3) {
+        Vtx cut[4];
+        int left = 0;
+        for (int i = 0; i < 3; i++) {
+            const Vtx *a = &in[t + i], *b = &in[t + (i + 1) % 3];
+            const bool a_in = a->x <= MAX_X * SUBPX,
+                       b_in = b->x <= MAX_X * SUBPX;
+            if (a_in) {
+                cut[left++] = *a;
+            }
+            if (a_in != b_in) {
+                const float f =
+                    (float)(MAX_X * SUBPX - a->x) / (float)(b->x - a->x);
+                Vtx* c = &cut[left++];
+                *c = *a;
+                c->x = MAX_X * SUBPX;
+#define BETWEEN(m, half) ((float)a->m + ((float)b->m - (float)a->m) * f + half)
+                c->y = (s16)floorf(BETWEEN(y, 0.5f));
+                c->u = BETWEEN(u, 0);
+                c->v = BETWEEN(v, 0);
+                c->r = (u8)BETWEEN(r, 0.5f);
+                c->g = (u8)BETWEEN(g, 0.5f);
+                c->b = (u8)BETWEEN(b, 0.5f);
+#undef BETWEEN
+            }
+        }
+        for (int i = 2; i < left; i++) {
+            varena[vused] = cut[0];
+            varena[vused + 1] = cut[i - 1];
+            varena[vused + 2] = cut[i];
+            EndPrim(passes, n, 3);
+        }
+    }
+}
+
 // Whether the four vertices are an upright rectangle that shows a texel for
 // each pixel. The texels of its right and bottom edges are not sampled then.
 static bool IsPlainCopy(const PVert* p) {
@@ -1803,7 +2104,7 @@ static void EmitPolygon(PVert* p, int n, bool poly, bool textured, bool raw,
         out[4] = MakeVtxUv(&p[3], poly, alpha, du, dv);
         out[5] = MakeVtxUv(&p[2], poly, alpha, du, dv);
     }
-    EndPrim(passes, n_passes, n == 4 ? 6 : 3);
+    EndPolygon(passes, n_passes, n == 4 ? 6 : 3);
 }
 
 // The CPU wrote the rectangle to the shadow.
@@ -1818,7 +2119,7 @@ static void NoteCpuWrite(int x, int y, int w, int h);
 // Returns false when it is one for the GPU.
 static bool DrawOnShadow(const PVert* o, int w, int h, bool semi) {
     int x0 = o->x, y0 = o->y, x1 = o->x + w - 1, y1 = o->y + h - 1;
-    if (w * h > MAX_CPU_PIXELS || mask_check || drawing_layer ||
+    if (w * h > MAX_CPU_PIXELS || mask_check || aim.layer ||
         !ClipToArea(&x0, &y0, &x1, &y1)) {
         return false;
     }
@@ -1843,8 +2144,8 @@ static bool DrawOnShadow(const PVert* o, int w, int h, bool semi) {
 
 static PVert VertexXY(u32 word, u32 color) {
     PVert v;
-    v.x = Sign11((int)word) + off_x;
-    v.y = Sign11((int)(word >> 16)) + off_y;
+    v.x = Sign11((int)word) + aim.off_x;
+    v.y = Sign11((int)(word >> 16)) + aim.off_y;
     v.u = v.v = 0;
     v.r = (u8)color;
     v.g = (u8)(color >> 8);
@@ -2028,7 +2329,7 @@ static void EmitRect(
     out[1] = out[3] = b;
     out[2] = out[5] = c;
     out[4] = d;
-    EndPrim(passes, n_passes, 6);
+    EndPolygon(passes, n_passes, 6);
 }
 
 static int PushRect(u_long* words, int max_len, int code) {
@@ -2153,6 +2454,64 @@ static int TakePrim(const u_long* packet, int max_len, int code) {
     return n;
 }
 
+// Works out where primitives go now.
+static void Aim(void) {
+    const Area* f = NULL;
+    Area in_layer;
+    aim.x0 = area_x0;
+    aim.y0 = area_y0;
+    aim.x1 = area_x1;
+    aim.y1 = area_y1;
+    aim.off_x = off_x;
+    aim.off_y = off_y;
+    aim.layer = drawing_layer;
+    aim.wide = -1;
+    aim.known = true;
+    if (drawing_layer) {
+        if (drawing_layer->wide_w) {
+            in_layer =
+                (Area){0, 0, drawing_layer->wide_w, drawing_layer->wide_h};
+            f = &in_layer;
+        }
+    } else if (area_x0 <= area_x1 && area_y0 <= area_y1) {
+        for (int i = PSYZ_WIDE_FRAMES - 1; i >= 0 && !f; i--) {
+            const Area* at = &wide[i].frame;
+            if (at->w && area_x0 >= at->x && area_y0 >= at->y &&
+                area_x1 < at->x + at->w && area_y1 < at->y + at->h) {
+                f = at;
+                aim.wide = i;
+                aim.layer = &wide[i].layer;
+            }
+        }
+    }
+    aim.hooked = f != NULL;
+    if (!f) {
+        return;
+    }
+    wide_draw = (PsyzWideDraw){
+        .index = aim.wide,
+        .x = f->x,
+        .y = f->y,
+        .w = f->w,
+        .h = f->h,
+        .left = WideLeft(f),
+        .top = WideTop(f),
+        .offset_x = off_x,
+        .offset_y = off_y,
+        .area_x0 = area_x0,
+        .area_y0 = area_y0,
+        .area_x1 = area_x1,
+        .area_y1 = area_y1};
+    int x1 = area_x1 + 1, y1 = area_y1 + 1;
+    ToWide(f, &aim.x0, &aim.y0, &x1, &y1, true);
+    aim.x1 = x1 - 1;
+    aim.y1 = y1 - 1;
+    aim.off_x += WideLeft(f) - f->x;
+    aim.off_y += WideTop(f) - f->y;
+}
+
+static int PushPrim(u_long* packets, int max_len, int code);
+
 int Draw_PushPrim(u_long* packets, int max_len) {
     if (max_len <= 0) {
         return 0;
@@ -2165,6 +2524,19 @@ int Draw_PushPrim(u_long* packets, int max_len) {
         (!taking.from || (packets >= taking.from && packets < taking.to))) {
         return TakePrim(packets, max_len, code);
     }
+    if (!aim.known) {
+        Aim();
+    }
+    if (aim.hooked && wide_hook) {
+        wide_draw.tpage = cur_tpage;
+        if (wide_hook(packets, max_len, &wide_draw)) {
+            return PrimWords(code, max_len);
+        }
+    }
+    return PushPrim(packets, max_len, code);
+}
+
+static int PushPrim(u_long* packets, int max_len, int code) {
     if ((code & 0x60) == 0x60) {
         return PushRect(packets, max_len, code);
     }
@@ -2252,12 +2624,63 @@ static void FillRow(u16* p, u16 color, int w) {
     }
 }
 
+// Fills [x0, x1) x [y0, y1) of a layer, or of VRAM's render target with NULL,
+// whatever the draw area.
+static void FillTarget(
+    Layer* to, int x0, int y0, int x1, int y1, u_char r, u_char g, u_char b) {
+    Reserve(6);
+    UseTarget(to);
+    ApplyScissor(x0, y0, x1 - 1, y1 - 1);
+    DrawState s = {0};
+    s.tex = TEX_NONE;
+    s.pass = PASS_ALL;
+    s.set_mask = mask_set;
+    s.check_mask = mask_check;
+    ApplyState(&s);
+    PVert q[4];
+    for (int i = 0; i < 4; i++) {
+        q[i].x = i & 1 ? x1 : x0;
+        q[i].y = i & 2 ? y1 : y0;
+        q[i].u = q[i].v = 0;
+        // 8-bit channels whose top 5 bits are the PS1 colour
+        q[i].r = (u8)(r & 0xF8);
+        q[i].g = (u8)(g & 0xF8);
+        q[i].b = (u8)(b & 0xF8);
+    }
+    Vtx* out = &varena[vused];
+    out[0] = MakeVtx(&q[0], false, TC_ALPHA_OPAQUE);
+    out[1] = MakeVtx(&q[1], false, TC_ALPHA_OPAQUE);
+    out[2] = MakeVtx(&q[2], false, TC_ALPHA_OPAQUE);
+    out[3] = MakeVtx(&q[1], false, TC_ALPHA_OPAQUE);
+    out[4] = MakeVtx(&q[3], false, TC_ALPHA_OPAQUE);
+    out[5] = MakeVtx(&q[2], false, TC_ALPHA_OPAQUE);
+    vused += 6;
+}
+
+// Fills the rectangle of VRAM in the wide frames. Returns true when that was
+// all of it.
+static bool FillWide(int x, int y, int w, int h, u_char r, u_char g, u_char b) {
+    bool all = false;
+    for (int i = 0; n_wide && i < PSYZ_WIDE_FRAMES; i++) {
+        const Area* f = &wide[i].frame;
+        int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+        if (!f->w || !ToWide(f, &x0, &y0, &x1, &y1, true)) {
+            continue;
+        }
+        FillTarget(&wide[i].layer, x0, y0, x1, y1, r, g, b);
+        NoteWideDraw(i, x0, y0, x1 - 1, y1 - 1);
+        all |= x >= f->x && y >= f->y && x + w <= f->x + f->w &&
+               y + h <= f->y + f->h;
+    }
+    return all;
+}
+
 void Draw_ClearImage(RECT* rect, u_char r, u_char g, u_char b) {
     int x, y, w, h;
     if (!is_init && !InitPlatform()) {
         return;
     }
-    if (!ClipRect(rect, &x, &y, &w, &h)) {
+    if (!ClipRect(rect, &x, &y, &w, &h) || FillWide(x, y, w, h, r, g, b)) {
         return;
     }
     // CPU: the shadow. Both copies have a block the fill covers whole after
@@ -2276,42 +2699,8 @@ void Draw_ClearImage(RECT* rect, u_char r, u_char g, u_char b) {
             }
         }
     }
-    // GPU: a quad of the colour, outside the draw area
-    Reserve(6);
-    int sx0 = area_x0, sy0 = area_y0, sx1 = area_x1, sy1 = area_y1;
-    area_x0 = x;
-    area_y0 = y;
-    area_x1 = x + w - 1;
-    area_y1 = y + h - 1;
-    ApplyScissor();
-    DrawState s = {0};
-    s.tex = TEX_NONE;
-    s.pass = PASS_ALL;
-    s.set_mask = mask_set;
-    s.check_mask = mask_check;
-    ApplyState(&s);
-    PVert q[4];
-    for (int i = 0; i < 4; i++) {
-        q[i].x = x + (i & 1 ? w : 0);
-        q[i].y = y + (i & 2 ? h : 0);
-        q[i].u = q[i].v = 0;
-        // 8-bit channels whose top 5 bits are the PS1 colour
-        q[i].r = (u8)(r & 0xF8);
-        q[i].g = (u8)(g & 0xF8);
-        q[i].b = (u8)(b & 0xF8);
-    }
-    Vtx* out = &varena[vused];
-    out[0] = MakeVtx(&q[0], false, TC_ALPHA_OPAQUE);
-    out[1] = MakeVtx(&q[1], false, TC_ALPHA_OPAQUE);
-    out[2] = MakeVtx(&q[2], false, TC_ALPHA_OPAQUE);
-    out[3] = MakeVtx(&q[1], false, TC_ALPHA_OPAQUE);
-    out[4] = MakeVtx(&q[3], false, TC_ALPHA_OPAQUE);
-    out[5] = MakeVtx(&q[2], false, TC_ALPHA_OPAQUE);
-    vused += 6;
-    area_x0 = sx0;
-    area_y0 = sy0;
-    area_x1 = sx1;
-    area_y1 = sy1;
+    // GPU: the same
+    FillTarget(NULL, x, y, x + w, y + h, r, g, b);
 
     Tc_NoteWrite(&tc, x, y, w, h);
     for (int by = y / TC_VBLOCK; by <= (y + h - 1) / TC_VBLOCK; by++) {
@@ -2357,6 +2746,7 @@ void Draw_LoadImage(RECT* rect, u_long* p) {
                 &src[(y + j - rect->y) * rect->w + (x - rect->x)], w);
     }
     NoteCpuWrite(x, y, w, h);
+    WideTakeRect(x, y, w, h);
 }
 
 void Draw_StoreImage(RECT* rect, u_long* p) {
@@ -2392,6 +2782,10 @@ void Draw_MoveImage(RECT* rect, unsigned int x, unsigned int y) {
     if (!w || !h || (src_x == dst_x && src_y == dst_y && !mask_set)) {
         return; // some games move an area onto itself
     }
+    if (n_wide && !mask_set && !mask_check &&
+        WideMoveRect(src_x, src_y, dst_x, dst_y, w, h)) {
+        return;
+    }
     if (RectDirty(src_x, src_y, w, h)) {
         const bool apart = src_x + w <= dst_x || dst_x + w <= src_x ||
                            src_y + h <= dst_y || dst_y + h <= src_y;
@@ -2400,18 +2794,19 @@ void Draw_MoveImage(RECT* rect, unsigned int x, unsigned int y) {
             UploadStale(dst_x, dst_y, dst_x + w - 1, dst_y + h - 1);
             if (!mask_set && !mask_check &&
                 !((src_x | src_y | dst_x | dst_y | w | h) & 7)) {
-                GpuCopy(&vram_tex, src_x, src_y, dst_x, dst_y, w, h);
+                GpuCopy(&vram_tex, &vram_tex, src_x, src_y, dst_x, dst_y, w, h);
             } else {
                 // by way of page_tex: the tiles around it, then its pixels
                 const int x0 = src_x & ~7, y0 = src_y & ~7;
                 const int x1 = (src_x + w + 7) & ~7, y1 = (src_y + h + 7) & ~7;
                 Reserve(6);
-                GpuCopy(&page_tex, x0, y0, x0, y0, x1 - x0, y1 - y0);
-                BeginCopy(TEX_COPY, true);
+                GpuCopy(&vram_tex, &page_tex, x0, y0, x0, y0, x1 - x0, y1 - y0);
+                BeginCopy(NULL, TEX_COPY, true);
                 EmitCopy(dst_x, dst_y, dst_x + w, dst_y + h, src_x - dst_x,
                          src_y - dst_y);
             }
             NoteGpuBlocks(dst_x, dst_y, dst_x + w - 1, dst_y + h - 1);
+            WideTakeRect(dst_x, dst_y, w, h);
             return;
         }
         Readback(src_x, src_y, w, h);
@@ -2424,6 +2819,7 @@ void Draw_MoveImage(RECT* rect, unsigned int x, unsigned int y) {
                 &shadow[(src_y + row) * VRAM_W + src_x], w);
     }
     NoteCpuWrite(dst_x, dst_y, w, h);
+    WideTakeRect(dst_x, dst_y, w, h);
 }
 
 void Draw_ResetBuffer(void) {}
@@ -2446,6 +2842,7 @@ void Draw_Reset(void) {
     area_x0 = area_y0 = 0;
     area_x1 = VRAM_W - 1;
     area_y1 = VRAM_H - 1;
+    aim.known = false;
     mask_set = mask_check = false;
     display_enabled = true;
 }
@@ -2501,16 +2898,19 @@ void Draw_SetTextureWindow(unsigned int mask_x, unsigned int mask_y,
 void Draw_SetAreaStart(int x, int y) {
     area_x0 = x;
     area_y0 = y;
+    aim.known = false;
 }
 
 void Draw_SetAreaEnd(int x, int y) {
     area_x1 = x;
     area_y1 = y;
+    aim.known = false;
 }
 
 void Draw_SetOffset(int x, int y) {
     off_x = Sign11(x);
     off_y = Sign11(y);
+    aim.known = false;
 }
 
 void Draw_SetMask(int bit0, int bit1) {
@@ -2525,8 +2925,32 @@ static int ShownLines(void) {
     return MIN(disp_lines * (game_h > 256 ? 2 : 1), game_h);
 }
 
+// The wide frame that the display area is, or -1.
+static int ShownWide(void) {
+    for (int i = PSYZ_WIDE_FRAMES - 1; n_wide && i >= 0; i--) {
+        const Area* f = &wide[i].frame;
+        if (f->w == game_w && f->h == ShownLines() && f->x == disp_x &&
+            f->y == disp_y && !display_rgb24) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Whether what the top screen shows now covers all of it.
+static bool ShowsWide(void) {
+    return instead >= 0 && layers[instead].rt ? layers[instead].wide_w != 0
+                                              : ShownWide() >= 0;
+}
+
 // Top screen rectangle showing the PS1 display area.
 static void PresentRect(int* x, int* y, int* w, int* h) {
+    if (ShowsWide()) {
+        *x = *y = 0;
+        *w = TOP_W;
+        *h = TOP_H;
+        return;
+    }
     VideoLayoutIn in = {0};
     in.fb = (PsyzSize){game_w, game_h};
     in.aspect = aspect_mode;
@@ -2582,6 +3006,7 @@ static bool UpdateRgb24(void) {
 static void DrawOnScreen(C3D_RenderTarget* target, const C3D_Mtx* proj) {
     FlushBatch();
     C3D_FrameDrawOn(target);
+    open_target = &elsewhere;
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, loc_proj, proj);
     C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
     state_valid = false; // the target changed
@@ -2959,6 +3384,11 @@ static void PresentTop(bool rgb24) {
     if (instead >= 0 && layers[instead].rt) {
         from.x = from.y = 0;
         tex = TEX_LAYER - instead;
+    } else if (ShownWide() >= 0) {
+        tex = TEX_WIDE - ShownWide();
+    }
+    if (ShowsWide()) {
+        from = (Area){0, 0, TOP_W, TOP_H};
     }
     const bool sides = display_enabled && (sides_inner || sides_outer) &&
                        (to.w < TOP_W || to.h < TOP_H);
@@ -3016,7 +3446,7 @@ static void Present(void) {
     }
     bool rgb24 = display_rgb24 && display_enabled && UpdateRgb24();
     BeginFrame();
-    if (display_enabled && !rgb24) {
+    if (display_enabled && !rgb24 && ShownWide() < 0) {
         const int x1 = MIN(disp_x + game_w, VRAM_W) - 1;
         const int y1 = disp_y + ShownLines() - 1;
         UploadStale(disp_x, disp_y, x1, MIN(y1, VRAM_H - 1));
@@ -3326,6 +3756,7 @@ static void LoadGpuState(const GpuState* s) {
     off_y = s->off_y;
     mask_set = s->mask_set;
     mask_check = s->mask_check;
+    aim.known = false;
 }
 
 // The state words of TakePrim.
@@ -3337,14 +3768,12 @@ static void LoadTakenState(const u32* state) {
     area_y0 = MAX((s16)(state[2] >> 16), 0);
     area_x1 = MIN((s16)state[3], TOP_W - 1);
     area_y1 = MIN((s16)(state[3] >> 16), TOP_H - 1);
+    aim.known = false;
 }
 
-static bool InitLayer(Layer* l) {
+static bool InitLayerTex(Layer* l) {
     if (l->rt) {
         return true;
-    }
-    if (!InitBottom()) {
-        return false;
     }
     if (C3D_TexInitVRAM(&l->tex, LAYER_TEX_W, LAYER_TEX_H, GPU_RGBA5551)) {
         l->rt = C3D_RenderTargetCreateFromTex(&l->tex, GPU_TEXFACE_2D, 0, -1);
@@ -3356,6 +3785,10 @@ static bool InitLayer(Layer* l) {
         LOG_ONCE("no memory for a layer");
     }
     return l->rt != NULL;
+}
+
+static bool InitLayer(Layer* l) {
+    return l->rt || (InitBottom() && InitLayerTex(l));
 }
 
 static void ClearLayer(void) {
@@ -3381,9 +3814,10 @@ static void DrawLayer(Layer* l) {
     BeginFrame();
     FlushBatch();
     drawing_layer = l;
-    OpenTarget();
+    OpenTarget(l);
     ClearLayer();
     off_x = off_y = 0;
+    aim.known = false;
     mask_set = true; // the alpha that says that a pixel is there
     mask_check = false;
     for (int at = 0; at < l->drawn_used;) {
@@ -3398,24 +3832,31 @@ static void DrawLayer(Layer* l) {
     FlushBatch();
     drawing_layer = NULL;
     BeginFrame();
-    OpenTarget();
+    OpenTarget(NULL);
     LoadGpuState(&before);
 }
 
 int Psyz_3dsBeginLayerOnce(int layer) {
+    return Psyz_3dsBeginLayerWide(layer, 0, 0);
+}
+
+int Psyz_3dsBeginLayerWide(int layer, int w, int h) {
     if (layer < 0 || layer >= PSYZ_3DS_LAYERS || taking.layer ||
         taking.at_once || !InitLayer(&layers[layer])) {
         return -1;
     }
-    const GpuState whole = {
-        .area_x1 = TOP_W - 1, .area_y1 = TOP_H - 1, .mask_set = true};
+    const GpuState whole = {.area_x1 = (w ? w : TOP_W) - 1,
+                            .area_y1 = (h ? h : TOP_H) - 1,
+                            .mask_set = true};
     taking.at_once = true;
     taking.before = SaveGpuState();
     BeginFrame();
     FlushBatch();
     drawing_layer = &layers[layer];
     drawing_layer->stale = true; // the kept list isn't what it shows
-    OpenTarget();
+    drawing_layer->wide_w = w;
+    drawing_layer->wide_h = h;
+    OpenTarget(drawing_layer);
     ClearLayer();
     LoadGpuState(&whole);
     return 0;
@@ -3427,6 +3868,7 @@ int Psyz_3dsBeginLayer(int layer, const void* from, const void* to) {
         return -1;
     }
     taking.layer = &layers[layer];
+    taking.layer->wide_w = 0;
     taking.layer->used = 0;
     taking.from = from;
     taking.to = to;
@@ -3446,7 +3888,7 @@ int Psyz_3dsEndLayer(void) {
         above_dirty |= above == drawing_layer - layers;
         drawing_layer = NULL;
         BeginFrame();
-        OpenTarget();
+        OpenTarget(NULL);
         LoadGpuState(&taking.before);
         taking.at_once = false;
         return 1;
@@ -3607,3 +4049,194 @@ unsigned char* Psyz_VideoAllocVramDump(int* w, int* h) {
 }
 
 int Psyz_VideoSetSoftwareRenderer(int on) { return on ? -1 : 0; }
+
+// ===== wide frames =====
+
+int Psyz_WideSetFrame(int index, int x, int y, int w, int h) {
+    if (index < 0 || index >= PSYZ_WIDE_FRAMES || ((x | y) & 15) || w < 0 ||
+        w > PSYZ_WIDE_W || h < 0 || h > PSYZ_WIDE_H || x < 0 || y < 0 ||
+        x + w > VRAM_W || y + h > VRAM_H || (!is_init && !InitPlatform())) {
+        return -1;
+    }
+    Wide* to = &wide[index];
+    const Area old = to->frame;
+    if (old.w == w && (!w || (old.x == x && old.y == y && old.h == h))) {
+        return 0;
+    }
+    if (old.w) {
+        SyncWide(old.x, old.y, old.x + old.w - 1, old.y + old.h - 1);
+        n_wide--;
+        to->frame.w = 0;
+    }
+    aim.known = false;
+    if (!w) {
+        return 0;
+    }
+    if (!InitLayerTex(&to->layer)) {
+        return -1;
+    }
+    const bool set = mask_set, check = mask_check;
+    mask_set = mask_check = false;
+    FillTarget(&to->layer, 0, 0, LAYER_TEX_W, LAYER_TEX_H, 0, 0, 0);
+    mask_set = set;
+    mask_check = check;
+    to->frame = (Area){x, y, w, h};
+    n_wide++;
+    if (wide_copy_of == index) {
+        wide_copy_of = -1;
+    }
+    WideTakeRect(x, y, w, h);
+    return 0;
+}
+
+void Psyz_WideSetHook(PsyzWideHook hook) { wide_hook = hook; }
+
+void Psyz_WidePrim(const u_long* words, int len) {
+    if (aim.hooked && len > 0) {
+        PushPrim((u_long*)words, len, (int)(words[0] >> 24) & 0xFF);
+    }
+}
+
+// Brings wide_copy up to date with a picture between the rows and columns.
+static bool CopyWide(int index, float u0, float v0, float u1, float v1) {
+    if (!wide_copy.data &&
+        !C3D_TexInitVRAM(&wide_copy, LAYER_TEX_W, LAYER_TEX_H, GPU_RGBA5551)) {
+        LOG_ONCE("no memory for the copy of a wide frame");
+        return false;
+    }
+    if (wide_copy_of != index) {
+        wide_copy_of = index;
+        memset(wide_copied, 0, sizeof(wide_copied));
+    }
+    const int bx0 = CLAMP((int)u0, 0, PSYZ_WIDE_W - 1) / TC_VBLOCK;
+    const int bx1 = CLAMP((int)u1, 0, PSYZ_WIDE_W - 1) / TC_VBLOCK;
+    const int by0 = CLAMP((int)v0, 0, PSYZ_WIDE_H - 1) / TC_VBLOCK;
+    const int by1 = CLAMP((int)v1, 0, PSYZ_WIDE_H - 1) / TC_VBLOCK;
+    const u32 columns = (~0u >> (31 - (bx1 - bx0))) << bx0;
+    int first = -1, last = -1;
+    for (int by = by0; by <= by1; by++) {
+        if (columns & ~wide_copied[by]) {
+            first = first < 0 ? by : first;
+            last = by;
+            wide_copied[by] |= columns;
+        }
+    }
+    if (first >= 0) {
+        GpuCopy(&wide[index].layer.tex, &wide_copy, bx0 * TC_VBLOCK,
+                first * TC_VBLOCK, bx0 * TC_VBLOCK, first * TC_VBLOCK,
+                (bx1 - bx0 + 1) * TC_VBLOCK, (last - first + 1) * TC_VBLOCK);
+    }
+    return true;
+}
+
+// A corner of a quad in the target, before its texture coordinates are moved to
+// where the GPU samples: see SUBPX.
+static Vtx WideCorner(const PsyzWideVertex* c, const Area* from) {
+    const float x = c->x + (float)(aim.off_x - wide_draw.offset_x);
+    const float y = c->y + (float)(aim.off_y - wide_draw.offset_y);
+    Vtx v;
+    v.x = (s16)CLAMP(
+        floorf((x + (float)wide_draw.x) * SUBPX + 0.5f) + POLY_BIAS_X, -32768,
+        32767);
+    v.y = (s16)CLAMP(
+        floorf((y + (float)wide_draw.y) * SUBPX + 0.5f) + POLY_BIAS_Y, -32768,
+        32767);
+    v.u = c->u + (float)WideLeft(from);
+    v.v = c->v + (float)WideTop(from);
+    v.r = ModulateColor(c->r, true);
+    v.g = ModulateColor(c->g, true);
+    v.b = ModulateColor(c->b, true);
+    v.a = TC_ALPHA_OPAQUE;
+    return v;
+}
+
+// As UvShift.
+static void ShiftWideUv(Vtx* a, Vtx* b, Vtx* c) {
+    const float bx = (float)(b->x - a->x) / SUBPX;
+    const float by = (float)(b->y - a->y) / SUBPX;
+    const float cx = (float)(c->x - a->x) / SUBPX;
+    const float cy = (float)(c->y - a->y) / SUBPX;
+    const float det = bx * cy - cx * by;
+    float du = UV_START, dv = UV_START;
+    if (det != 0.0f) {
+        const float ox = (float)(SUBPX / 2 - POLY_BIAS_X) / SUBPX;
+        const float oy = (float)(SUBPX / 2 - POLY_BIAS_Y) / SUBPX;
+        const float bu = b->u - a->u, cu = c->u - a->u;
+        const float bv = b->v - a->v, cv = c->v - a->v;
+        du -= ((bu * cy - cu * by) * ox + (cu * bx - bu * cx) * oy) / det;
+        dv -= ((bv * cy - cv * by) * ox + (cv * bx - bv * cx) * oy) / det;
+    }
+    a->u += du;
+    b->u += du;
+    c->u += du;
+    a->v += dv;
+    b->v += dv;
+    c->v += dv;
+}
+
+int Psyz_WideQuads(int from, const PsyzWideVertex* v, int quads, int how) {
+    if (!aim.hooked || from < 0 || from >= PSYZ_WIDE_FRAMES ||
+        !wide[from].frame.w) {
+        return -1;
+    }
+    const Area* f = &wide[from].frame;
+    DrawState passes[2] = {{0}};
+    passes[0].tex = (s8)(TEX_WIDE_PAGE - from);
+    if (from == aim.wide && quads > 0) {
+        float u0 = v[0].u, v0 = v[0].v, u1 = u0, v1 = v0;
+        for (int i = 1; i < quads * 4; i++) {
+            u0 = MIN(u0, v[i].u);
+            v0 = MIN(v0, v[i].v);
+            u1 = MAX(u1, v[i].u);
+            v1 = MAX(v1, v[i].v);
+        }
+        const float left = (float)WideLeft(f), top = (float)WideTop(f);
+        BeginFrame();
+        if (!CopyWide(from, u0 + left, v0 + top, u1 + left, v1 + top)) {
+            return -1;
+        }
+        passes[0].tex = (s8)(TEX_WIDE_PAGE - PSYZ_WIDE_FRAMES);
+    }
+    passes[0].dither = (how & PSYZ_WIDE_DITHER) && DitherOn();
+    passes[0].set_mask = mask_set;
+    passes[0].check_mask = mask_check;
+    passes[1] = passes[0];
+    passes[0].pass = PASS_NOSTP;
+    passes[1].pass = PASS_STP;
+    passes[1].blend = how & PSYZ_WIDE_BLEND ? (u8)BlendOf(how) : BLEND_NONE;
+    for (int i = 0; i < quads; i++, v += 4) {
+        Vtx c[4];
+        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        for (int j = 0; j < 4; j++) {
+            c[j] = WideCorner(&v[j], f);
+            const int x = c[j].x >> 4, y = c[j].y >> 4;
+            x0 = j ? MIN(x0, x) : x;
+            y0 = j ? MIN(y0, y) : y;
+            x1 = j ? MAX(x1, x) : x;
+            y1 = j ? MAX(y1, y) : y;
+        }
+        if (!ClipToArea(&x0, &y0, &x1, &y1)) {
+            continue;
+        }
+        Reserve(6 * 2 * 2);
+        UseTarget(aim.layer);
+        ApplyScissor(aim.x0, aim.y0, aim.x1, aim.y1);
+        if (aim.wide >= 0) {
+            NoteWideDraw(aim.wide, x0, y0, x1, y1);
+        }
+        Vtx* out = &varena[vused];
+        out[0] = c[0];
+        out[1] = c[1];
+        out[2] = c[2];
+        out[3] = c[1];
+        out[4] = c[3];
+        out[5] = c[2];
+        ShiftWideUv(&out[0], &out[1], &out[2]);
+        ShiftWideUv(&out[3], &out[4], &out[5]);
+        EndPolygon(passes, 2, 6);
+    }
+    return 0;
+}
+
+// Nothing but the screen shows them.
+unsigned char* Psyz_WideAllocCaptured(int index) { return NULL; }

@@ -1,5 +1,7 @@
 #include <psyz.h>
+#include <psyz/video.h>
 #include <stdbool.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include "../internal.h"
@@ -22,6 +24,9 @@ typedef struct {
 #define TRIANGLE 0x20
 
 static u16 vram[VRAM_W * VRAM_H];
+// What primitives are drawn to: VRAM, or a wide frame's picture, which has as
+// many pixels in a row.
+static u16* target = vram;
 static bool dither_enabled;
 
 static int SoftwareDither(void) {
@@ -67,7 +72,7 @@ static void WritePixel(int x, int y, u16 src, bool semi, int abr) {
         y > draw_area_end.y || x < 0 || x >= VRAM_W || y < 0 || y >= VRAM_H) {
         return;
     }
-    u16* out = &vram[y * VRAM_W + x];
+    u16* out = &target[y * VRAM_W + x];
     if (preserve_masked && (*out & 0x8000)) {
         return;
     }
@@ -107,7 +112,15 @@ static void WritePixel(int x, int y, u16 src, bool semi, int abr) {
         (u16)((src & 0x7fff) | ((src | (set_mask_bit ? 0x8000 : 0)) & 0x8000));
 }
 
+// The picture that Psyz_WideQuads samples in place of a texture page, or NULL.
+static const u16* wide_source;
+
 static u16 SampleTexture(int u, int v, u16 tpage, u16 clut) {
+    if (wide_source) {
+        return u >= 0 && u < PSYZ_WIDE_W && v >= 0 && v < PSYZ_WIDE_H
+                   ? wide_source[v * VRAM_W + u]
+                   : 0;
+    }
     u = ((u & twin_and_x) | twin_or_x) & 0xff;
     v = ((v & twin_and_y) | twin_or_y) & 0xff;
     int tx = (tpage & 0xf) * 64;
@@ -480,7 +493,7 @@ static void Software_MoveImage(PS1_RECT* rect, unsigned int x, unsigned int y) {
     }
 }
 
-static int Software_PushPrim(u_long* words, int max_len) {
+static int PushPrim(u_long* words, int max_len) {
     if (max_len <= 0) {
         return 0;
     }
@@ -602,6 +615,235 @@ static int Software_PushPrim(u_long* words, int max_len) {
     return 1;
 }
 
+// ===== wide frames =====
+//
+// VRAM gets everything as without them, and the larger pictures get it once
+// more. The two can be compared then: the middle of a picture is what the
+// frame has, but for what the hook does.
+
+typedef struct {
+    int x, y, w, h; // w: 0 for none
+    u16* pixels;    // rows of VRAM_W, made on first use
+} WideFrame;
+static WideFrame wide[PSYZ_WIDE_FRAMES];
+static PsyzWideHook wide_hook;
+static PsyzWideDraw wide_draw;
+
+static int WideLeft(const WideFrame* f) { return (PSYZ_WIDE_W - f->w) / 2; }
+static int WideTop(const WideFrame* f) { return (PSYZ_WIDE_H - f->h) / 2; }
+
+// The part of a rectangle of VRAM, [x0, x1) x [y0, y1), that is in the frame,
+// where the picture has it. extend: what ends at the frame's edge goes on to
+// the picture's.
+static bool ToWide(
+    const WideFrame* f, int* x0, int* y0, int* x1, int* y1, bool extend) {
+    for (const WideFrame* g = f + 1; g < wide + PSYZ_WIDE_FRAMES; g++) {
+        if (g->w && g->x == f->x && g->y == f->y) {
+            return false; // that one gets it
+        }
+    }
+    const bool l = *x0 <= f->x, r = *x1 >= f->x + f->w;
+    const bool t = *y0 <= f->y, b = *y1 >= f->y + f->h;
+    *x0 = (l ? 0 : *x0 - f->x) + WideLeft(f);
+    *y0 = (t ? 0 : *y0 - f->y) + WideTop(f);
+    *x1 = (r ? f->w : *x1 - f->x) + WideLeft(f);
+    *y1 = (b ? f->h : *y1 - f->y) + WideTop(f);
+    if (!f->w || *x0 >= *x1 || *y0 >= *y1) {
+        return false;
+    }
+    if (extend) {
+        *x0 = l ? 0 : *x0;
+        *y0 = t ? 0 : *y0;
+        *x1 = r ? PSYZ_WIDE_W : *x1;
+        *y1 = b ? PSYZ_WIDE_H : *y1;
+    }
+    return true;
+}
+
+// The wide frame that has the whole drawing area, or -1.
+static int WideOfArea(void) {
+    for (int i = PSYZ_WIDE_FRAMES - 1; i >= 0; i--) {
+        const WideFrame* f = &wide[i];
+        if (f->w && draw_area_start.x >= f->x && draw_area_start.y >= f->y &&
+            draw_area_end.x < f->x + f->w && draw_area_end.y < f->y + f->h &&
+            draw_area_start.x <= draw_area_end.x &&
+            draw_area_start.y <= draw_area_end.y) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void WideTakeRect(int x, int y, int w, int h);
+
+static int Software_PushPrim(u_long* words, int max_len) {
+    const int index = max_len > 0 ? WideOfArea() : -1;
+    if (index >= 0) {
+        const WideFrame* f = &wide[index];
+        const Point area_start = draw_area_start, area_end = draw_area_end;
+        const Point offset = draw_offset;
+        wide_draw = (PsyzWideDraw){
+            index,        f->x,       f->y,       f->w,     f->h,
+            WideLeft(f),  WideTop(f), offset.x,   offset.y, area_start.x,
+            area_start.y, area_end.x, area_end.y, cur_tpage};
+        int x0 = area_start.x, y0 = area_start.y;
+        int x1 = area_end.x + 1, y1 = area_end.y + 1;
+        ToWide(f, &x0, &y0, &x1, &y1, true);
+        draw_area_start = (Point){x0, y0};
+        draw_area_end = (Point){x1 - 1, y1 - 1};
+        draw_offset.x += WideLeft(f) - f->x;
+        draw_offset.y += WideTop(f) - f->y;
+        target = f->pixels;
+        if (!wide_hook || !wide_hook(words, max_len, &wide_draw)) {
+            PushPrim(words, max_len);
+        }
+        target = vram;
+        draw_area_start = area_start;
+        draw_area_end = area_end;
+        draw_offset = offset;
+    }
+    return PushPrim(words, max_len);
+}
+
+int SoftwareRasterizer_SetWide(int index, int x, int y, int w, int h) {
+    if (index < 0 || index >= PSYZ_WIDE_FRAMES || ((x | y) & 15) || w < 0 ||
+        w > PSYZ_WIDE_W || h < 0 || h > PSYZ_WIDE_H || x < 0 || y < 0 ||
+        x + w > VRAM_W || y + h > VRAM_H) {
+        return -1;
+    }
+    WideFrame* f = &wide[index];
+    if (f->w == w && (!w || (f->x == x && f->y == y && f->h == h))) {
+        return 0;
+    }
+    if (w) {
+        free(f->pixels);
+        f->pixels = calloc(VRAM_W * PSYZ_WIDE_H, sizeof(u16));
+        if (!f->pixels) {
+            f->w = 0;
+            return -1;
+        }
+    }
+    f->x = x;
+    f->y = y;
+    f->w = w;
+    f->h = h;
+    if (w) {
+        WideTakeRect(x, y, w, h);
+    }
+    return 0;
+}
+
+void Psyz_WideSetHook(PsyzWideHook hook) { wide_hook = hook; }
+
+void Psyz_WidePrim(const u_long* words, int len) {
+    if (target != vram) {
+        PushPrim((u_long*)words, len);
+    }
+}
+
+int Psyz_WideQuads(int from, const PsyzWideVertex* v, int quads, int how) {
+    if (target == vram || from < 0 || from >= PSYZ_WIDE_FRAMES ||
+        !wide[from].w) {
+        return -1;
+    }
+    const WideFrame *f = &wide[from], *to = &wide[wide_draw.index];
+    const bool semi = (how & PSYZ_WIDE_BLEND) != 0, dithered = dither_enabled;
+    const u16 tpage = (u16)((how & 3) << 5);
+    // corners in 1/16 of a pixel would take a rasterizer of its own: whole
+    // pixels, as all of the PS1's
+    dither_enabled = (how & PSYZ_WIDE_DITHER) != 0;
+    u16* copy = NULL;
+    if (f->pixels == target) {
+        // what it samples is the picture before this
+        copy = malloc(VRAM_W * PSYZ_WIDE_H * sizeof(u16));
+        if (copy) {
+            memcpy(copy, f->pixels, VRAM_W * PSYZ_WIDE_H * sizeof(u16));
+        }
+    }
+    wide_source = copy ? copy : f->pixels;
+    for (int i = 0; i < quads; i++, v += 4) {
+        SwVertex c[4];
+        for (int j = 0; j < 4; j++) {
+            c[j] = (SwVertex){
+                (int)floorf(v[j].x + 0.5f) + WideLeft(to),
+                (int)floorf(v[j].y + 0.5f) + WideTop(to),
+                (int)floorf(v[j].u + 0.5f) + WideLeft(f),
+                (int)floorf(v[j].v + 0.5f) + WideTop(f),
+                v[j].r,
+                v[j].g,
+                v[j].b};
+        }
+        RasterTriangle(
+            c[0], c[1], c[2], true, false, semi, true, tpage, 0, false);
+        RasterTriangle(
+            c[1], c[3], c[2], true, false, semi, true, tpage, 0, false);
+    }
+    wide_source = NULL;
+    free(copy);
+    dither_enabled = dithered;
+    return 0;
+}
+
+unsigned char* SoftwareRasterizer_CaptureWide(int index, int x, int y) {
+    for (int i = 0; index < 0 && i < PSYZ_WIDE_FRAMES; i++) {
+        if (wide[i].w && wide[i].x == x && wide[i].y == y) {
+            index = i;
+        }
+    }
+    if (index < 0 || index >= PSYZ_WIDE_FRAMES || !wide[index].w) {
+        return NULL;
+    }
+    unsigned char* out = malloc(PSYZ_WIDE_W * PSYZ_WIDE_H * 3);
+    for (int i = 0; out && i < PSYZ_WIDE_W * PSYZ_WIDE_H; i++) {
+        const u16 c =
+            wide[index].pixels[i / PSYZ_WIDE_W * VRAM_W + i % PSYZ_WIDE_W];
+        for (int j = 0; j < 3; j++) {
+            const int v = c >> (5 * j) & 31;
+            out[i * 3 + j] = (unsigned char)(v << 3 | v >> 2);
+        }
+    }
+    return out;
+}
+
+// A fill or a transfer has written [x, x + w) x [y, y + h) of VRAM: the
+// pictures get it from there.
+static void WideTakeRect(int x, int y, int w, int h) {
+    for (int i = 0; i < PSYZ_WIDE_FRAMES; i++) {
+        const WideFrame* f = &wide[i];
+        int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+        if (!ToWide(f, &x0, &y0, &x1, &y1, false)) {
+            continue;
+        }
+        for (int j = y0; j < y1; j++) {
+            memcpy(&f->pixels[j * VRAM_W + x0],
+                   &vram[(j - WideTop(f) + f->y) * VRAM_W + x0 - WideLeft(f) +
+                         f->x],
+                   (size_t)(x1 - x0) * sizeof(u16));
+        }
+    }
+}
+
+// What is moved from a wide frame to the same place in another one takes along
+// what the picture has beyond the frame's edges.
+static bool WideMoveRect(int sx, int sy, int dx, int dy, int w, int h) {
+    for (int i = 0; i < PSYZ_WIDE_FRAMES * PSYZ_WIDE_FRAMES; i++) {
+        const WideFrame* from = &wide[i % PSYZ_WIDE_FRAMES];
+        const WideFrame* to = &wide[i / PSYZ_WIDE_FRAMES];
+        int x0 = sx, y0 = sy, x1 = sx + w, y1 = sy + h;
+        if (from == to || from->w != to->w || from->h != to->h ||
+            sx - from->x != dx - to->x || sy - from->y != dy - to->y ||
+            !ToWide(from, &x0, &y0, &x1, &y1, true)) {
+            continue;
+        }
+        for (int j = y0; j < y1; j++) {
+            memcpy(&to->pixels[j * VRAM_W + x0], &from->pixels[j * VRAM_W + x0],
+                   (size_t)(x1 - x0) * sizeof(u16));
+        }
+        return true;
+    }
+    return false;
+}
+
 void SoftwareRasterizer_Reset(void) {
     memset(vram, 0, sizeof(vram));
     Software_Reset();
@@ -612,6 +854,34 @@ void SoftwareRasterizer_Reset(void) {
 }
 
 const u16* SoftwareRasterizer_GetVram(void) { return vram; }
+
+static void Software_ClearWide(PS1_RECT* rect, u_char r, u_char g, u_char b) {
+    Software_ClearImage(rect, r, g, b);
+    const u16 color = PackColor(r >> 3, g >> 3, b >> 3, set_mask_bit);
+    for (int i = 0; i < PSYZ_WIDE_FRAMES; i++) {
+        int x0 = rect->x, y0 = rect->y;
+        int x1 = rect->x + rect->w, y1 = rect->y + rect->h;
+        if (ToWide(&wide[i], &x0, &y0, &x1, &y1, true)) {
+            for (int y = y0; y < y1; y++) {
+                for (int x = x0; x < x1; x++) {
+                    wide[i].pixels[y * VRAM_W + x] = color;
+                }
+            }
+        }
+    }
+}
+
+static void Software_LoadWide(PS1_RECT* rect, u_long* data) {
+    Software_LoadImage(rect, data);
+    WideTakeRect(rect->x, rect->y, rect->w, rect->h);
+}
+
+static void Software_MoveWide(PS1_RECT* rect, unsigned int x, unsigned int y) {
+    Software_MoveImage(rect, x, y);
+    if (!WideMoveRect(rect->x, rect->y, (int)x, (int)y, rect->w, rect->h)) {
+        WideTakeRect((int)x, (int)y, rect->w, rect->h);
+    }
+}
 
 static void Software_FlushBuffer(void) {}
 static void Software_ResetBuffer(void) {}
@@ -626,10 +896,10 @@ const DrawBackend software_rasterizer = {
     .offset = Software_SetOffset,
     .horizontal_grid = Software_SetHorizontalGrid,
     .mask = Software_SetMask,
-    .clear_image = Software_ClearImage,
-    .load_image = Software_LoadImage,
+    .clear_image = Software_ClearWide,
+    .load_image = Software_LoadWide,
     .store_image = Software_StoreImage,
-    .move_image = Software_MoveImage,
+    .move_image = Software_MoveWide,
     .reset_buffer = Software_ResetBuffer,
     .flush_buffer = Software_FlushBuffer,
     .push_prim = Software_PushPrim,

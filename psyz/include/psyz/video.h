@@ -326,6 +326,103 @@ unsigned char* Psyz_VideoAllocCapturedFrame(int* w, int* h);
  */
 unsigned char* Psyz_VideoAllocVramDump(int* w, int* h);
 
+/** Wide frames: how many there can be at a time, and the size of each */
+#define PSYZ_WIDE_FRAMES 3
+#define PSYZ_WIDE_W 400
+#define PSYZ_WIDE_H 240
+
+/** @brief What the primitives that a wide frame gets are drawn with */
+typedef struct {
+    int index;                              /**< Psyz_WideSetFrame's, or -1 */
+    int x, y, w, h;                         /**< the frame in VRAM */
+    int left, top;                          /**< where it is in the picture */
+    int offset_x, offset_y;                 /**< the drawing offset, in VRAM */
+    int area_x0, area_y0, area_x1, area_y1; /**< the area, inclusive */
+    unsigned int tpage; /**< the texture page that sprites have */
+} PsyzWideDraw;
+
+/**
+ * @brief Sees a primitive before a wide frame gets it
+ *
+ * It may draw more of its own first with Psyz_WidePrim and Psyz_WideQuads.
+ *
+ * @param words The primitive's GP0 words
+ * @param len How many words follow in its packet at most, its own included
+ * @param draw What it is drawn with
+ * @return 1 when it has drawn all there is to draw, else 0
+ */
+typedef int (*PsyzWideHook)(
+    const u_long* words, int len, const PsyzWideDraw* draw);
+
+/** @brief A corner of Psyz_WideQuads */
+typedef struct {
+    float x, y;            /**< in the frame that is drawn */
+    float u, v;            /**< in the frame that it samples */
+    unsigned char r, g, b; /**< 128 leaves the colour as it is */
+} PsyzWideVertex;
+
+/** Psyz_WideQuads: how they are drawn. The blend mode (0 to 3) is added */
+#define PSYZ_WIDE_BLEND 4
+#define PSYZ_WIDE_DITHER 8
+
+/**
+ * @brief Draw a frame of VRAM as the middle of a larger picture
+ *
+ * What is drawn with the drawing area inside the frame goes to a picture of
+ * PSYZ_WIDE_W by PSYZ_WIDE_H pixels, one for one, with the frame in its middle.
+ * Where the area ends at an edge of the frame it goes on to the picture's edge.
+ * So do fills, and copies from one wide frame to the same place in the other.
+ * The picture starts black.
+ *
+ * VRAM has the frame's own pixels whenever something reads them. The 3DS shows
+ * the larger picture when the display area is the frame. On a PC it needs the
+ * software renderer, and is only there for Psyz_WideAllocCaptured.
+ *
+ * Setting a frame again as it is changes nothing. Of two wide frames at the
+ * same place the one with the higher index gets what is drawn.
+ *
+ * @param index 0 to PSYZ_WIDE_FRAMES - 1
+ * @param x Its left edge, a multiple of 16
+ * @param y Its top edge, a multiple of 16
+ * @param w Its width, or 0 for no such frame, as at first
+ * @param h Its height
+ * @return 0 on success, -1 if it can't be, or there is no memory for it
+ */
+int Psyz_WideSetFrame(int index, int x, int y, int w, int h);
+
+/** @brief Call this for each primitive that a wide frame gets, or NULL */
+void Psyz_WideSetHook(PsyzWideHook hook);
+
+/**
+ * @brief From a hook: draw a primitive to the larger picture alone
+ *
+ * @param words Its GP0 words, with the drawing offset still to be added
+ * @param len How many there are
+ */
+void Psyz_WidePrim(const u_long* words, int len);
+
+/**
+ * @brief From a hook: draw quads with a wide frame's picture as their texture
+ *
+ * As the PS1 draws a polygon from a 15-bit page, but the coordinates can lie
+ * outside of either frame, as far as the picture goes.
+ *
+ * @param from The frame they sample. It can be the one that is drawn
+ * @param v Four corners each, in the order of a POLY_FT4
+ * @param quads How many
+ * @param how The blend mode with PSYZ_WIDE_BLEND, PSYZ_WIDE_DITHER, or 0
+ * @return 0 on success, -1 when that frame isn't wide
+ */
+int Psyz_WideQuads(int from, const PsyzWideVertex* v, int quads, int how);
+
+/**
+ * @brief Get a wide frame's picture as RGB888, PSYZ_WIDE_W by PSYZ_WIDE_H
+ *
+ * @param index The frame, or -1 for the one that the display area is
+ * @return NULL if there is none, or a buffer to be destroyed with free(ptr)
+ */
+unsigned char* Psyz_WideAllocCaptured(int index);
+
 /** @brief What the lower screen of the 3DS shows */
 typedef enum {
     /** The log and the renderer's statistics (default). The renderer leaves the
@@ -448,6 +545,19 @@ int Psyz_3dsBeginLayer(int layer, const void* from, const void* to);
 int Psyz_3dsBeginLayerOnce(int layer);
 
 /**
+ * @brief The same, with the layer as the larger picture of a wide frame
+ *
+ * The frame is at (0, 0) for what is drawn, and in the middle of the layer
+ * (Psyz_WideSetFrame). The hook sees the primitives, with an index of -1.
+ *
+ * @param layer 0 to PSYZ_3DS_LAYERS - 1
+ * @param w The frame's width
+ * @param h Its height
+ * @return 0 on success, -1 if there is no memory for it or a layer is open
+ */
+int Psyz_3dsBeginLayerWide(int layer, int w, int h);
+
+/**
  * @brief End what Psyz_3dsBeginLayer began
  *
  * The layer is drawn now, but only if its primitives aren't the same as the
@@ -497,8 +607,9 @@ int Psyz_3dsShowLayerAbove(int layer, int x, int y);
  *
  * For a picture of the program's own between two of the game's. As much of the
  * layer shows, from its corner on, as the display area is large, and in the
- * same place. It has no effect while the upper screen keeps its picture
- * (Psyz_3dsHoldUpperScreen), or the display is off.
+ * same place, or all of it when it is wide (Psyz_3dsBeginLayerWide). It has no
+ * effect while the upper screen keeps its picture (Psyz_3dsHoldUpperScreen), or
+ * the display is off.
  *
  * @param layer The layer, or -1 for the display area again
  * @return 0 on success, -1 if there is no such layer
