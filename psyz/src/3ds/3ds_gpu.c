@@ -300,6 +300,7 @@ typedef struct {
 static Wide wide[PSYZ_WIDE_FRAMES];
 static int n_wide; // that have a frame
 static PsyzWideHook wide_hook;
+static PsyzWideAreaHook wide_area_hook;
 static PsyzWideDraw wide_draw;
 // A copy of one of the pictures, for when it is drawn to itself, and which
 // 16x16 blocks of it are up to date.
@@ -2454,6 +2455,18 @@ static int TakePrim(const u_long* packet, int max_len, int code) {
     return n;
 }
 
+// The wide frame that the draw area is in, or -1.
+static int WideOfArea(void) {
+    for (int i = PSYZ_WIDE_FRAMES - 1; n_wide && i >= 0; i--) {
+        const Area* at = &wide[i].frame;
+        if (at->w && area_x0 >= at->x && area_y0 >= at->y &&
+            area_x1 < at->x + at->w && area_y0 < at->y + at->h) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 // Works out where primitives go now.
 static void Aim(void) {
     const Area* f = NULL;
@@ -2474,14 +2487,15 @@ static void Aim(void) {
             f = &in_layer;
         }
     } else if (area_x0 <= area_x1 && area_y0 <= area_y1) {
-        for (int i = PSYZ_WIDE_FRAMES - 1; i >= 0 && !f; i--) {
-            const Area* at = &wide[i].frame;
-            if (at->w && area_x0 >= at->x && area_y0 >= at->y &&
-                area_x1 < at->x + at->w && area_y1 < at->y + at->h) {
-                f = at;
-                aim.wide = i;
-                aim.layer = &wide[i].layer;
-            }
+        aim.wide = WideOfArea();
+        if (aim.wide < 0 && n_wide && wide_area_hook) {
+            wide_area_hook(area_x0, area_y0, area_x1, area_y1);
+            aim.known = true;
+            aim.wide = WideOfArea();
+        }
+        if (aim.wide >= 0) {
+            f = &wide[aim.wide].frame;
+            aim.layer = &wide[aim.wide].layer;
         }
     }
     aim.hooked = f != NULL;
@@ -2528,7 +2542,7 @@ int Draw_PushPrim(u_long* packets, int max_len) {
         Aim();
     }
     if (aim.hooked && wide_hook) {
-        wide_draw.tpage = cur_tpage;
+        wide_draw.tpage = cur_tpage | (env_dither ? 0x200u : 0);
         if (wide_hook(packets, max_len, &wide_draw)) {
             return PrimWords(code, max_len);
         }
@@ -4090,6 +4104,8 @@ int Psyz_WideSetFrame(int index, int x, int y, int w, int h) {
 }
 
 void Psyz_WideSetHook(PsyzWideHook hook) { wide_hook = hook; }
+
+void Psyz_WideSetAreaHook(PsyzWideAreaHook hook) { wide_area_hook = hook; }
 
 void Psyz_WidePrim(const u_long* words, int len) {
     if (aim.hooked && len > 0) {

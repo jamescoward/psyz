@@ -627,6 +627,7 @@ typedef struct {
 } WideFrame;
 static WideFrame wide[PSYZ_WIDE_FRAMES];
 static PsyzWideHook wide_hook;
+static PsyzWideAreaHook wide_area_hook;
 static PsyzWideDraw wide_draw;
 
 static int WideLeft(const WideFrame* f) { return (PSYZ_WIDE_W - f->w) / 2; }
@@ -665,7 +666,7 @@ static int WideOfArea(void) {
     for (int i = PSYZ_WIDE_FRAMES - 1; i >= 0; i--) {
         const WideFrame* f = &wide[i];
         if (f->w && draw_area_start.x >= f->x && draw_area_start.y >= f->y &&
-            draw_area_end.x < f->x + f->w && draw_area_end.y < f->y + f->h &&
+            draw_area_end.x < f->x + f->w && draw_area_start.y < f->y + f->h &&
             draw_area_start.x <= draw_area_end.x &&
             draw_area_start.y <= draw_area_end.y) {
             return i;
@@ -677,15 +678,29 @@ static int WideOfArea(void) {
 static void WideTakeRect(int x, int y, int w, int h);
 
 static int Software_PushPrim(u_long* words, int max_len) {
-    const int index = max_len > 0 ? WideOfArea() : -1;
+    int index = max_len > 0 ? WideOfArea() : -1;
+    if (index < 0 && wide_area_hook && max_len > 0) {
+        static Point start, end; // the last one that it saw
+        if (memcmp(&start, &draw_area_start, sizeof(start)) ||
+            memcmp(&end, &draw_area_end, sizeof(end))) {
+            start = draw_area_start;
+            end = draw_area_end;
+            wide_area_hook(start.x, start.y, end.x, end.y);
+            index = WideOfArea();
+        }
+    }
     if (index >= 0) {
         const WideFrame* f = &wide[index];
         const Point area_start = draw_area_start, area_end = draw_area_end;
         const Point offset = draw_offset;
         wide_draw = (PsyzWideDraw){
-            index,        f->x,       f->y,       f->w,     f->h,
-            WideLeft(f),  WideTop(f), offset.x,   offset.y, area_start.x,
-            area_start.y, area_end.x, area_end.y, cur_tpage};
+            index,        f->x,
+            f->y,         f->w,
+            f->h,         WideLeft(f),
+            WideTop(f),   offset.x,
+            offset.y,     area_start.x,
+            area_start.y, area_end.x,
+            area_end.y,   cur_tpage | (dither_enabled ? 0x200u : 0)};
         int x0 = area_start.x, y0 = area_start.y;
         int x1 = area_end.x + 1, y1 = area_end.y + 1;
         ToWide(f, &x0, &y0, &x1, &y1, true);
@@ -734,6 +749,8 @@ int SoftwareRasterizer_SetWide(int index, int x, int y, int w, int h) {
 }
 
 void Psyz_WideSetHook(PsyzWideHook hook) { wide_hook = hook; }
+
+void Psyz_WideSetAreaHook(PsyzWideAreaHook hook) { wide_area_hook = hook; }
 
 void Psyz_WidePrim(const u_long* words, int len) {
     if (target != vram) {

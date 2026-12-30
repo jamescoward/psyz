@@ -2026,6 +2026,8 @@ int Psyz_WideSetFrame(int index, int x, int y, int w, int h) { return -1; }
 
 void Psyz_WideSetHook(PsyzWideHook hook) {}
 
+void Psyz_WideSetAreaHook(PsyzWideAreaHook hook) {}
+
 void Psyz_WidePrim(const u_long* words, int len) {}
 
 int Psyz_WideQuads(int from, const PsyzWideVertex* v, int quads, int how) {

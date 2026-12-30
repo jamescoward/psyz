@@ -327,7 +327,7 @@ unsigned char* Psyz_VideoAllocCapturedFrame(int* w, int* h);
 unsigned char* Psyz_VideoAllocVramDump(int* w, int* h);
 
 /** Wide frames: how many there can be at a time, and the size of each */
-#define PSYZ_WIDE_FRAMES 3
+#define PSYZ_WIDE_FRAMES 4
 #define PSYZ_WIDE_W 400
 #define PSYZ_WIDE_H 240
 
@@ -338,7 +338,7 @@ typedef struct {
     int left, top;                          /**< where it is in the picture */
     int offset_x, offset_y;                 /**< the drawing offset, in VRAM */
     int area_x0, area_y0, area_x1, area_y1; /**< the area, inclusive */
-    unsigned int tpage; /**< the texture page that sprites have */
+    unsigned int tpage; /**< what sprites have: the word of a DR_TPAGE */
 } PsyzWideDraw;
 
 /**
@@ -371,8 +371,9 @@ typedef struct {
  * What is drawn with the drawing area inside the frame goes to a picture of
  * PSYZ_WIDE_W by PSYZ_WIDE_H pixels, one for one, with the frame in its middle.
  * Where the area ends at an edge of the frame it goes on to the picture's edge.
- * So do fills, and copies from one wide frame to the same place in the other.
- * The picture starts black.
+ * An area that ends below the frame counts as well, but what it has there
+ * beyond the picture is lost. So do fills, and copies from one wide frame to
+ * the same place in the other. The picture starts black.
  *
  * VRAM has the frame's own pixels whenever something reads them. The 3DS shows
  * the larger picture when the display area is the frame. On a PC it needs the
@@ -392,6 +393,17 @@ int Psyz_WideSetFrame(int index, int x, int y, int w, int h);
 
 /** @brief Call this for each primitive that a wide frame gets, or NULL */
 void Psyz_WideSetHook(PsyzWideHook hook);
+
+/**
+ * @brief Sees a drawing area (inclusive) that is in no wide frame
+ *
+ * It can make one of it with Psyz_WideSetFrame, for a program that draws its
+ * scene elsewhere first, to use as a texture.
+ */
+typedef void (*PsyzWideAreaHook)(int x0, int y0, int x1, int y1);
+
+/** @brief Call this when something is drawn with such an area, or NULL */
+void Psyz_WideSetAreaHook(PsyzWideAreaHook hook);
 
 /**
  * @brief From a hook: draw a primitive to the larger picture alone
