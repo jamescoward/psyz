@@ -95,6 +95,14 @@ picture of the program's own between two of the game's. `Psyz_3dsBeginLayerOnce`
 draws to a layer at once and keeps nothing, for such a picture that is never the
 same twice.
 
+**The sides.** `Psyz_3dsSetSides` fills what the picture leaves free on the top
+screen with the picture's own edges, mirrored and much blurred. At each VSync the
+GPU shrinks the picture to 64x32, blurs that, and has the last sides follow it at
+a limited pace, with the blend equations MIN and MAX. The four small textures
+take 32 KB of video memory, from the first use on. `Psyz_3dsCutSides` is for a
+cut to another scene, and `Psyz_3dsUpperArea` tells which part of the screen the
+picture covers.
+
 **HOME and sleep.** HOME opens the HOME Menu at the game's next VSync; closing
 the program from there ends it. While the HOME Menu is open or the console
 sleeps, no time passes for the PS1: the root counters and the vblank
