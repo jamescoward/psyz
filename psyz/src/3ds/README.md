@@ -101,6 +101,8 @@ sleeps, no time passes for the PS1: the root counters and the vblank
 interrupt stop, so the game's callbacks don't run, and they carry on where
 they stopped when it comes back. The log says how long it was away. A game
 that doesn't call VSync (a long load) doesn't answer HOME until it does.
+`Psyz_3dsPause` stops that clock too, for a program that has something to
+finish before it lets the console sleep.
 
 ## Memory and the arena
 

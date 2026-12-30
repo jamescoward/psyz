@@ -101,6 +101,19 @@ void Psyz_AdjustPathCB(int (*callback)(char* dst, const char* src, int maxlen));
 int Psyz_QuitRequested(void);
 
 /**
+ * @brief Stop the PS1's clock, or let it go on
+ *
+ * Meanwhile the root counters and the vblank interrupt stop, and the thread
+ * that raises them sleeps. The backend does this by itself while the HOME Menu
+ * is open and while the console sleeps. The calls nest.
+ *
+ * Only the 3DS backend has this function.
+ *
+ * @param on 1 to stop the clock, 0 to end one such stop
+ */
+void Psyz_3dsPause(int on);
+
+/**
  * @brief Join two path components with the platform's path separator
  *
  * Automatically handles path separators to avoid double separators.
