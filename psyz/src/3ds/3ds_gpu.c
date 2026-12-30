@@ -244,12 +244,14 @@ static int instead = -1; // the layer shown in place of the display area, or -1
 // few texels first, so all of it costs less than filling the screen once.
 #define SIDES_W 64
 #define SIDES_H 32
-enum { SIDES_SMALL, SIDES_ACROSS, SIDES_SHOWN, SIDES_TEXTURES = 4 };
-static C3D_Tex sides_tex[SIDES_TEXTURES]; // the last two take turns; first use
+// The shader makes texcoord1 of the position, for the dither texture: one for
+// 8 pixels. In a target that is 8 across, texture unit 1 has a whole texture.
+#define SIDES_UNIT 8
+enum { SIDES_GOAL, SIDES_SPARE, SIDES_SHOWN, SIDES_TEXTURES };
+static C3D_Tex sides_tex[SIDES_TEXTURES]; // made on first use
 static C3D_RenderTarget* sides_rt[SIDES_TEXTURES];
 static C3D_Mtx proj_sides;
 static int sides_inner, sides_outer; // brightness, 0 to 255
-static int sides_now;                // which of the last two shows
 static bool sides_there; // it has the picture of the present before this one
 #define HELD_W 256
 #define HELD_H 512
@@ -947,9 +949,10 @@ static void MakeVramProjection(void) {
     proj_layer = proj_vram;
     proj_layer.r[0].x = 2.0f / (LAYER_TEX_W * SUBPX);
     proj_layer.r[1].y = 2.0f / (LAYER_TEX_H * SUBPX);
+    // a small target of the sides is SIDES_UNIT by SIDES_UNIT, whatever its
+    // size
     proj_sides = proj_vram;
-    proj_sides.r[0].x = 2.0f / (SIDES_W * SUBPX);
-    proj_sides.r[1].y = 2.0f / (SIDES_H * SUBPX);
+    proj_sides.r[0].x = proj_sides.r[1].y = 2.0f / (SIDES_UNIT * SUBPX);
     // the screens' targets are 240x400 and 240x320 and rotated: x and y in
     // screen pixels, y = 0 at the top
     C3D_Mtx ortho, scale;
@@ -2665,14 +2668,6 @@ static void DrawHeld(void) {
 
 // ===== the sides =====
 
-// How the colour of a pass comes out of its texture: texture * scale / 255
-// + texture * whole + add, or less add.
-typedef struct {
-    u8 scale, add;
-    bool whole, less;
-    GPU_BLENDEQUATION blend;
-} SidesPass;
-
 static bool InitSides(void) {
     if (sides_rt[SIDES_TEXTURES - 1]) {
         return true;
@@ -2710,8 +2705,8 @@ static void AddTap(const Area* from, float du, float dv, float weight) {
     }
     for (int i = 0; i < 6; i++) {
         const int right = corners[i] & 1, down = corners[i] >> 1;
-        const PVert v = {.x = right ? SIDES_W : 0,
-                         .y = down ? SIDES_H : 0,
+        const PVert v = {.x = right ? SIDES_UNIT : 0,
+                         .y = down ? SIDES_UNIT : 0,
                          .u = from->x + (right ? from->w : 0),
                          .v = from->y + (down ? from->h : 0)};
         varena[vused++] =
@@ -2751,53 +2746,49 @@ static void BlurSides(int from, int to, bool down) {
     DrawTaps();
 }
 
-static void DrawSidesPass(int tex, const SidesPass* pass) {
-    const Area all = {0, 0, SIDES_W, SIDES_H};
-    int stage = 0;
-    BindForSides(tex, GPU_CLAMP_TO_EDGE);
-    C3D_TexEnv* env = C3D_GetTexEnv(stage++);
+// One stage of the combiners, for the colour alone.
+static C3D_TexEnv* SidesStage(
+    int stage, GPU_TEVSRC a, GPU_TEVSRC b, GPU_COMBINEFUNC func, u32 constant) {
+    C3D_TexEnv* env = C3D_GetTexEnv(stage);
     C3D_TexEnvInit(env);
-    C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_CONSTANT, 0);
-    C3D_TexEnvFunc(env, C3D_Both, pass->scale ? GPU_MODULATE : GPU_REPLACE);
-    C3D_TexEnvColor(env, 0xFF000000 | pass->scale * 0x010101u);
-    if (pass->whole) {
-        env = C3D_GetTexEnv(stage++);
-        C3D_TexEnvInit(env);
-        C3D_TexEnvSrc(env, C3D_Both, GPU_PREVIOUS, GPU_TEXTURE0, 0);
-        C3D_TexEnvFunc(env, C3D_Both, GPU_ADD);
-    }
-    if (pass->add) {
-        env = C3D_GetTexEnv(stage++);
-        C3D_TexEnvInit(env);
-        C3D_TexEnvSrc(env, C3D_Both, GPU_PREVIOUS, GPU_CONSTANT, 0);
-        C3D_TexEnvFunc(env, C3D_Both, pass->less ? GPU_SUBTRACT : GPU_ADD);
-        C3D_TexEnvColor(env, pass->add * 0x010101u);
-    }
-    C3D_AlphaBlend(pass->blend, pass->blend, GPU_ONE,
-                   pass->blend == GPU_BLEND_ADD ? GPU_ZERO : GPU_ONE, GPU_ONE,
-                   pass->blend == GPU_BLEND_ADD ? GPU_ZERO : GPU_ONE);
+    C3D_TexEnvSrc(env, C3D_RGB, a, b, GPU_PRIMARY_COLOR);
+    C3D_TexEnvFunc(env, C3D_RGB, func);
+    C3D_TexEnvColor(env, constant * 0x010101u);
+    return env;
+}
+
+// Starts a pass over a whole small target from two textures of that size.
+static void BeginSidesPass(int tex0, int tex1, GPU_BLENDEQUATION blend) {
+    BindForSides(TEX_SIDES - tex0, GPU_CLAMP_TO_EDGE);
+    C3D_TexBind(1, &sides_tex[tex1]);
+    C3D_AlphaBlend(blend, GPU_BLEND_ADD, GPU_ONE, GPU_ONE, GPU_ONE, GPU_ZERO);
+}
+
+static void EndSidesPass(void) {
+    const Area all = {0, 0, SIDES_W, SIDES_H};
     AddTap(&all, 0, 0, 1);
     FlushBatch();
+}
+
+static void CopySides(int from, int to) {
+    DrawOnScreen(sides_rt[to], &proj_sides);
+    BindForSides(TEX_SIDES - from, GPU_CLAMP_TO_EDGE);
+    EndSidesPass();
 }
 
 // Works out the sides from the picture that is about to be shown: shrunk,
 // blurred, and followed at a limited pace. What flickers or passes by goes into
 // them slowly, but they are never further from the picture than a quarter of
-// its brightness, so a fade or a flash comes through at once.
+// its brightness, so a fade or a flash comes through at once. All of it is
+// adding and taking off, which stops at black and at white.
 static void UpdateSides(int tex, Area from) {
-    static const SidesPass follow[] = {
-        {0, 3, false, false, GPU_BLEND_MIN}, // at most so much brighter
-        {0, 3, false, true, GPU_BLEND_MAX},  // or darker than the last time
-        {64, 3, true, false, GPU_BLEND_MIN},
-        {191, 3, false, true, GPU_BLEND_MAX}};
-    static const SidesPass whole = {0, 0, false, false, GPU_BLEND_ADD};
+    enum { PACE = 3 }; // of 255, for each picture that is presented
     // pairs of pixels, so that each of the picture's counts
     const float step_x = (float)from.w / SIDES_W;
     const float step_y = (float)from.h / SIDES_H;
     const int across = (int)(step_x / 2 + 0.99f);
     const int down = (int)(step_y / 2 + 0.99f);
-    const int before = sides_now, next = before ^ 1;
-    DrawOnScreen(sides_rt[SIDES_SMALL], &proj_sides);
+    DrawOnScreen(sides_rt[SIDES_GOAL], &proj_sides);
     BindForSides(tex, GPU_REPEAT);
     for (int i = 0; i < across * down; i++) {
         AddTap(
@@ -2807,24 +2798,54 @@ static void UpdateSides(int tex, Area from) {
             1.0f / (float)(i + 1));
     }
     DrawTaps();
-    BlurSides(SIDES_SMALL, SIDES_ACROSS, false);
-    BlurSides(SIDES_ACROSS, SIDES_SMALL, true);
-    DrawOnScreen(sides_rt[SIDES_SHOWN + next], &proj_sides);
-    DrawSidesPass(TEX_SIDES - SIDES_SMALL, &whole);
-    for (int i = 0; i < (int)LEN(follow) && sides_there; i++) {
-        DrawSidesPass(TEX_SIDES - (i < 2 ? SIDES_SHOWN + before : SIDES_SMALL),
-                      &follow[i]);
+    BlurSides(SIDES_GOAL, SIDES_SPARE, false);
+    BlurSides(SIDES_SPARE, SIDES_GOAL, true);
+    if (!sides_there) {
+        CopySides(SIDES_GOAL, SIDES_SHOWN);
+        sides_there = true;
+        return;
     }
+    // A step from the last ones: the difference times 64, which is white from 4
+    // on, times PACE / 255. A difference of 1 still makes a step of 1.
+    CopySides(SIDES_SHOWN, SIDES_SPARE);
+    for (int less = 0; less < 2; less++) {
+        BeginSidesPass(SIDES_GOAL, SIDES_SHOWN,
+                       less ? GPU_BLEND_REVERSE_SUBTRACT : GPU_BLEND_ADD);
+        C3D_TexEnvScale(
+            SidesStage(0, less ? GPU_TEXTURE1 : GPU_TEXTURE0,
+                       less ? GPU_TEXTURE0 : GPU_TEXTURE1, GPU_SUBTRACT, 0),
+            C3D_RGB, GPU_TEVSCALE_4);
+        for (int stage = 1; stage < 3; stage++) {
+            C3D_TexEnvScale(
+                SidesStage(stage, GPU_PREVIOUS, GPU_PREVIOUS, GPU_REPLACE, 0),
+                C3D_RGB, GPU_TEVSCALE_4);
+        }
+        SidesStage(3, GPU_PREVIOUS, GPU_CONSTANT, GPU_MODULATE, PACE);
+        EndSidesPass();
+    }
+    // and what they are still darker than 3/4 of the picture, or brighter than
+    // 5/4 of it
+    CopySides(SIDES_SPARE, SIDES_SHOWN);
+    BeginSidesPass(SIDES_GOAL, SIDES_SPARE, GPU_BLEND_ADD);
+    SidesStage(0, GPU_TEXTURE0, GPU_CONSTANT, GPU_MODULATE, 191);
+    SidesStage(1, GPU_PREVIOUS, GPU_CONSTANT, GPU_SUBTRACT, PACE);
+    SidesStage(2, GPU_PREVIOUS, GPU_TEXTURE1, GPU_SUBTRACT, 0);
+    EndSidesPass();
+    BeginSidesPass(SIDES_GOAL, SIDES_SPARE, GPU_BLEND_REVERSE_SUBTRACT);
+    SidesStage(0, GPU_TEXTURE0, GPU_CONSTANT, GPU_MODULATE, 64);
+    SidesStage(1, GPU_PREVIOUS, GPU_CONSTANT, GPU_ADD, PACE);
+    SidesStage(2, GPU_PREVIOUS, GPU_TEXTURE0, GPU_ADD, 0);
+    SidesStage(3, GPU_TEXTURE1, GPU_PREVIOUS, GPU_SUBTRACT, 0);
+    EndSidesPass();
+    C3D_TexBind(1, &dither_tex);
     state_valid = false;
-    sides_now = next;
-    sides_there = true;
 }
 
 // Fills the top screen around the picture.
 static void DrawSides(Area picture) {
     const int xs[4] = {0, picture.x, picture.x + picture.w, TOP_W};
     const int ys[4] = {0, picture.y, picture.y + picture.h, TOP_H};
-    BindForSides(TEX_SIDES - (SIDES_SHOWN + sides_now), GPU_CLAMP_TO_EDGE);
+    BindForSides(TEX_SIDES - SIDES_SHOWN, GPU_CLAMP_TO_EDGE);
     C3D_TexEnv* env = C3D_GetTexEnv(0);
     C3D_TexEnvInit(env);
     C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_PRIMARY_COLOR, 0);

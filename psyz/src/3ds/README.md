@@ -98,8 +98,9 @@ same twice.
 **The sides.** `Psyz_3dsSetSides` fills what the picture leaves free on the top
 screen with the picture's own edges, mirrored and much blurred. At each VSync the
 GPU shrinks the picture to 64x32, blurs that, and has the last sides follow it at
-a limited pace, with the blend equations MIN and MAX. The four small textures
-take 32 KB of video memory, from the first use on. `Psyz_3dsCutSides` is for a
+a limited pace. (That was simpler with the blend equations MIN and MAX, but
+Azahar 2127.1 applies those one draw late with OpenGL.) The three small textures
+take 24 KB of video memory, from the first use on. `Psyz_3dsCutSides` is for a
 cut to another scene, and `Psyz_3dsUpperArea` tells which part of the screen the
 picture covers.
 
