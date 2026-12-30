@@ -2858,7 +2858,10 @@ static void DrawSides(Area picture) {
             vused + 6 > vcap) {
             continue;
         }
-        static const u8 corners[6] = {0, 1, 2, 1, 3, 2};
+        // cut from the picture's corner to the screen's, so that all four of
+        // those cells look the same
+        static const u8 cuts[2][6] = {{0, 1, 2, 1, 3, 2}, {0, 1, 3, 0, 3, 2}};
+        const u8* corners = cuts[cell == 0 || cell == 8];
         for (int i = 0; i < 6; i++) {
             const int ix = cx + (corners[i] & 1), iy = cy + (corners[i] >> 1);
             const bool at_picture = ix >= 1 && ix <= 2 && iy >= 1 && iy <= 2;
