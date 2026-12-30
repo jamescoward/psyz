@@ -270,7 +270,7 @@ static struct {
     Thread thread;
 } later;
 static volatile int copies_done; // in this frame, by the GPU
-static int unshown; // VSyncs since the upper screen was drawn
+static int unshown;              // VSyncs since the upper screen was drawn
 
 // The sides (Psyz_3dsSetSides): what the picture leaves free on the top screen
 // shows the picture's edges mirrored, much blurred. The picture is shrunk to a
