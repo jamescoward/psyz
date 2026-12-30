@@ -29,8 +29,8 @@ jobs:
     steps:
       - name: Clone repo
         uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - name: Fetch the submodules this job builds with
+        run: git submodule update --init --depth 1 external/SDL
 
       - name: Install Ninja
         run: sudo apt-get update && sudo apt-get install -y ninja-build

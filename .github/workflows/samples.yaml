@@ -20,8 +20,8 @@ jobs:
           sudo apt-get install build-essential cmake ninja-build libsdl2-dev libxtst-dev
       - name: Clone repo
         uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - name: Fetch the submodules this job builds with
+        run: git submodule update --init --recursive --depth 1 external/SDL external/cimgui
       - name: Compile samples (PC)
         run: |
           for cmake_file in samples/*/CMakeLists.txt; do
