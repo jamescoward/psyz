@@ -1684,7 +1684,7 @@ static bool WideMoveRect(int sx, int sy, int dx, int dy, int w, int h) {
         }
         ToWide(a, &x0, &y0, &x1, &y1, true);
         Reserve(6);
-        BeginCopy(&wide[to].layer, TEX_WIDE - from, false);
+        BeginCopy(&wide[to].layer, TEX_WIDE - from, true);
         EmitCopy(x0, y0, x1, y1, 0, 0);
         NoteWideDraw(to, x0, y0, x1 - 1, y1 - 1);
         return true;
@@ -2802,7 +2802,7 @@ void Draw_MoveImage(RECT* rect, unsigned int x, unsigned int y) {
     if (!w || !h || (src_x == dst_x && src_y == dst_y && !mask_set)) {
         return; // some games move an area onto itself
     }
-    if (n_wide && !mask_set && !mask_check &&
+    if (n_wide && !mask_check &&
         WideMoveRect(src_x, src_y, dst_x, dst_y, w, h)) {
         return;
     }
