@@ -90,14 +90,15 @@ typedef struct {
 // what a batch of triangles needs from the fixed-function pipeline
 enum {
     TEX_NONE = -1,
-    TEX_STAGE = -2, // the LoadImage staging texture
-    TEX_VRAM = -3,  // the VRAM render target (presenting)
-    TEX_RGB24 = -4, // the 24-bit display texture (presenting)
-    TEX_PAGE = -5,  // drawn 15-bit pages, see page_tex
-    TEX_COPY = -6,  // page_tex, for moving its pixels as they are
-    TEX_PANEL = -7, // the program's picture for the bottom screen (presenting)
-    TEX_HELD = -8,  // held_tex (presenting)
-    TEX_LAYER = -9, // the first of the layers (presenting), then downwards
+    TEX_STAGE = -2,  // the LoadImage staging texture
+    TEX_VRAM = -3,   // the VRAM render target (presenting)
+    TEX_RGB24 = -4,  // the 24-bit display texture (presenting)
+    TEX_PAGE = -5,   // drawn 15-bit pages, see page_tex
+    TEX_COPY = -6,   // page_tex, for moving its pixels as they are
+    TEX_PANEL = -7,  // the program's picture for the bottom screen (presenting)
+    TEX_HELD = -8,   // held_tex (presenting)
+    TEX_LAYER = -9,  // the first of the layers (presenting), then downwards
+    TEX_SIDES = -20, // the first of sides_tex, then downwards
 };
 enum {
     BLEND_NONE = 0,
@@ -237,6 +238,19 @@ static Area above_area;  // of Psyz_3dsDrawAbove's picture, which has no size
 static C3D_Tex held_tex; // made on first use
 static bool held_copied; // it has the picture that is kept now
 static int instead = -1; // the layer shown in place of the display area, or -1
+
+// The sides (Psyz_3dsSetSides): what the picture leaves free on the top screen
+// shows the picture's edges mirrored, much blurred. The picture is shrunk to a
+// few texels first, so all of it costs less than filling the screen once.
+#define SIDES_W 64
+#define SIDES_H 32
+enum { SIDES_SMALL, SIDES_ACROSS, SIDES_SHOWN, SIDES_TEXTURES = 4 };
+static C3D_Tex sides_tex[SIDES_TEXTURES]; // the last two take turns; first use
+static C3D_RenderTarget* sides_rt[SIDES_TEXTURES];
+static C3D_Mtx proj_sides;
+static int sides_inner, sides_outer; // brightness, 0 to 255
+static int sides_now;                // which of the last two shows
+static bool sides_there; // it has the picture of the present before this one
 #define HELD_W 256
 #define HELD_H 512
 
@@ -667,6 +681,9 @@ static C3D_Tex* TexOf(int tex) {
     case TEX_HELD:
         return &held_tex;
     default:
+        if (tex <= TEX_SIDES) {
+            return &sides_tex[TEX_SIDES - tex];
+        }
         if (tex <= TEX_LAYER) {
             return &layers[TEX_LAYER - tex].tex;
         }
@@ -930,6 +947,9 @@ static void MakeVramProjection(void) {
     proj_layer = proj_vram;
     proj_layer.r[0].x = 2.0f / (LAYER_TEX_W * SUBPX);
     proj_layer.r[1].y = 2.0f / (LAYER_TEX_H * SUBPX);
+    proj_sides = proj_vram;
+    proj_sides.r[0].x = 2.0f / (SIDES_W * SUBPX);
+    proj_sides.r[1].y = 2.0f / (SIDES_H * SUBPX);
     // the screens' targets are 240x400 and 240x320 and rotated: x and y in
     // screen pixels, y = 0 at the top
     C3D_Mtx ortho, scale;
@@ -2589,10 +2609,14 @@ static void DrawQuad(const DrawState* s, Area from, Area to) {
     state_valid = false; // and what DrawQuad set itself
 }
 
+// Where the PS1 display area is in its texture.
+static Area DisplayArea(bool rgb24) {
+    return (Area){rgb24 ? 0 : disp_x, rgb24 ? 0 : disp_y, game_w, ShownLines()};
+}
+
 // The PS1 display area, scaled to a rectangle of the screen drawn on.
 static void DrawDisplay(bool rgb24, Area to) {
-    const Area from = {rgb24 ? 0 : disp_x, rgb24 ? 0 : disp_y, game_w,
-                       ShownLines()};
+    const Area from = DisplayArea(rgb24);
     DrawState s = {0};
     s.tex = rgb24 ? TEX_RGB24 : TEX_VRAM;
     s.raw = true;
@@ -2637,6 +2661,222 @@ static void DrawHeld(void) {
     }
     FlushBatch();
     state_valid = false;
+}
+
+// ===== the sides =====
+
+// How the colour of a pass comes out of its texture: texture * scale / 255
+// + texture * whole + add, or less add.
+typedef struct {
+    u8 scale, add;
+    bool whole, less;
+    GPU_BLENDEQUATION blend;
+} SidesPass;
+
+static bool InitSides(void) {
+    if (sides_rt[SIDES_TEXTURES - 1]) {
+        return true;
+    }
+    for (int i = 0; i < SIDES_TEXTURES; i++) {
+        if (!sides_tex[i].data &&
+            !C3D_TexInitVRAM(&sides_tex[i], SIDES_W, SIDES_H, GPU_RGBA8)) {
+            return false;
+        }
+        C3D_TexSetWrap(&sides_tex[i], GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+        sides_rt[i] =
+            C3D_RenderTargetCreateFromTex(&sides_tex[i], GPU_TEXFACE_2D, 0, -1);
+        if (!sides_rt[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Binds a texture for the passes, whose state has nothing to do with the PS1's.
+static void BindForSides(int tex, GPU_TEXTURE_WRAP_PARAM wrap) {
+    const DrawState s = {
+        .tex = (s8)tex, .raw = true, .pass = PASS_ALL, .linear = true};
+    state_valid = false; // the pass before set up its own
+    ApplyState(&s);
+    C3D_TexSetWrap(TexOf(tex), wrap, wrap);
+}
+
+// A quad over a whole small target, from the texture around from + (du, dv).
+// weight is what it counts among those drawn there so far, itself included.
+static void AddTap(const Area* from, float du, float dv, float weight) {
+    static const u8 corners[6] = {0, 1, 2, 1, 3, 2};
+    if (vused + 6 > vcap) {
+        return;
+    }
+    for (int i = 0; i < 6; i++) {
+        const int right = corners[i] & 1, down = corners[i] >> 1;
+        const PVert v = {.x = right ? SIDES_W : 0,
+                         .y = down ? SIDES_H : 0,
+                         .u = from->x + (right ? from->w : 0),
+                         .v = from->y + (down ? from->h : 0)};
+        varena[vused++] =
+            MakeVtxUv(&v, false, (u8)(weight * 255.0f + 0.5f), du, dv);
+    }
+}
+
+// Draws the taps that were added. Each one is blended over those before it by
+// its share, which keeps their average within a step of the exact one.
+static void DrawTaps(void) {
+    C3D_TexEnv* env = C3D_GetTexEnv(0);
+    C3D_TexEnvSrc(env, C3D_Alpha, GPU_PRIMARY_COLOR, 0, 0);
+    C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA,
+                   GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ZERO);
+    FlushBatch();
+}
+
+// One of the two directions of the blur: pairs of texels at both sides of each
+// one, by a bell curve. The outermost texels go on past the edges.
+static void BlurSides(int from, int to, bool down) {
+    static const u8 across[] = {64, 53, 36, 20, 9, 3}; // out of 370
+    static const u8 along[] = {64, 45, 16, 3};
+    const u8* bell = down ? along : across;
+    const int n = down ? LEN(along) : LEN(across);
+    const Area all = {0, 0, SIDES_W, SIDES_H};
+    float sum = 0;
+    DrawOnScreen(sides_rt[to], &proj_sides);
+    BindForSides(TEX_SIDES - from, GPU_CLAMP_TO_EDGE);
+    for (int i = n - 1; i >= 0; i--) {
+        for (int side = -1; side <= 1; side += 2) {
+            const float at = (float)side * ((float)i * 2 + 0.5f);
+            sum += bell[i];
+            AddTap(&all, down ? 0 : at, down ? at : 0, (float)bell[i] / sum);
+        }
+    }
+    DrawTaps();
+}
+
+static void DrawSidesPass(int tex, const SidesPass* pass) {
+    const Area all = {0, 0, SIDES_W, SIDES_H};
+    int stage = 0;
+    BindForSides(tex, GPU_CLAMP_TO_EDGE);
+    C3D_TexEnv* env = C3D_GetTexEnv(stage++);
+    C3D_TexEnvInit(env);
+    C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_CONSTANT, 0);
+    C3D_TexEnvFunc(env, C3D_Both, pass->scale ? GPU_MODULATE : GPU_REPLACE);
+    C3D_TexEnvColor(env, 0xFF000000 | pass->scale * 0x010101u);
+    if (pass->whole) {
+        env = C3D_GetTexEnv(stage++);
+        C3D_TexEnvInit(env);
+        C3D_TexEnvSrc(env, C3D_Both, GPU_PREVIOUS, GPU_TEXTURE0, 0);
+        C3D_TexEnvFunc(env, C3D_Both, GPU_ADD);
+    }
+    if (pass->add) {
+        env = C3D_GetTexEnv(stage++);
+        C3D_TexEnvInit(env);
+        C3D_TexEnvSrc(env, C3D_Both, GPU_PREVIOUS, GPU_CONSTANT, 0);
+        C3D_TexEnvFunc(env, C3D_Both, pass->less ? GPU_SUBTRACT : GPU_ADD);
+        C3D_TexEnvColor(env, pass->add * 0x010101u);
+    }
+    C3D_AlphaBlend(pass->blend, pass->blend, GPU_ONE,
+                   pass->blend == GPU_BLEND_ADD ? GPU_ZERO : GPU_ONE, GPU_ONE,
+                   pass->blend == GPU_BLEND_ADD ? GPU_ZERO : GPU_ONE);
+    AddTap(&all, 0, 0, 1);
+    FlushBatch();
+}
+
+// Works out the sides from the picture that is about to be shown: shrunk,
+// blurred, and followed at a limited pace. What flickers or passes by goes into
+// them slowly, but they are never further from the picture than a quarter of
+// its brightness, so a fade or a flash comes through at once.
+static void UpdateSides(int tex, Area from) {
+    static const SidesPass follow[] = {
+        {0, 3, false, false, GPU_BLEND_MIN}, // at most so much brighter
+        {0, 3, false, true, GPU_BLEND_MAX},  // or darker than the last time
+        {64, 3, true, false, GPU_BLEND_MIN},
+        {191, 3, false, true, GPU_BLEND_MAX}};
+    static const SidesPass whole = {0, 0, false, false, GPU_BLEND_ADD};
+    // pairs of pixels, so that each of the picture's counts
+    const float step_x = (float)from.w / SIDES_W;
+    const float step_y = (float)from.h / SIDES_H;
+    const int across = (int)(step_x / 2 + 0.99f);
+    const int down = (int)(step_y / 2 + 0.99f);
+    const int before = sides_now, next = before ^ 1;
+    DrawOnScreen(sides_rt[SIDES_SMALL], &proj_sides);
+    BindForSides(tex, GPU_REPEAT);
+    for (int i = 0; i < across * down; i++) {
+        AddTap(
+            &from,
+            ((float)(i % across) + 0.5f) * step_x / (float)across - step_x / 2,
+            ((float)(i / across) + 0.5f) * step_y / (float)down - step_y / 2,
+            1.0f / (float)(i + 1));
+    }
+    DrawTaps();
+    BlurSides(SIDES_SMALL, SIDES_ACROSS, false);
+    BlurSides(SIDES_ACROSS, SIDES_SMALL, true);
+    DrawOnScreen(sides_rt[SIDES_SHOWN + next], &proj_sides);
+    DrawSidesPass(TEX_SIDES - SIDES_SMALL, &whole);
+    for (int i = 0; i < (int)LEN(follow) && sides_there; i++) {
+        DrawSidesPass(TEX_SIDES - (i < 2 ? SIDES_SHOWN + before : SIDES_SMALL),
+                      &follow[i]);
+    }
+    state_valid = false;
+    sides_now = next;
+    sides_there = true;
+}
+
+// Fills the top screen around the picture.
+static void DrawSides(Area picture) {
+    const int xs[4] = {0, picture.x, picture.x + picture.w, TOP_W};
+    const int ys[4] = {0, picture.y, picture.y + picture.h, TOP_H};
+    BindForSides(TEX_SIDES - (SIDES_SHOWN + sides_now), GPU_CLAMP_TO_EDGE);
+    C3D_TexEnv* env = C3D_GetTexEnv(0);
+    C3D_TexEnvInit(env);
+    C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_PRIMARY_COLOR, 0);
+    C3D_TexEnvFunc(env, C3D_RGB, GPU_MODULATE);
+    C3D_TexEnvSrc(env, C3D_Alpha, GPU_PRIMARY_COLOR, 0, 0);
+    C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
+    for (int cell = 0; cell < 9; cell++) {
+        const int cx = cell % 3, cy = cell / 3;
+        if (cell == 4 || xs[cx] == xs[cx + 1] || ys[cy] == ys[cy + 1] ||
+            vused + 6 > vcap) {
+            continue;
+        }
+        static const u8 corners[6] = {0, 1, 2, 1, 3, 2};
+        for (int i = 0; i < 6; i++) {
+            const int ix = cx + (corners[i] & 1), iy = cy + (corners[i] >> 1);
+            const bool at_picture = ix >= 1 && ix <= 2 && iy >= 1 && iy <= 2;
+            const u8 light = (u8)(at_picture ? sides_inner : sides_outer);
+            // as far into the picture as the corner is outside it
+            const int x = ix == 0   ? picture.x
+                          : ix == 3 ? 2 * picture.w + picture.x - TOP_W
+                                    : xs[ix] - picture.x;
+            const int y = iy == 0   ? picture.y
+                          : iy == 3 ? 2 * picture.h + picture.y - TOP_H
+                                    : ys[iy] - picture.y;
+            const PVert at = {
+                .x = xs[ix], .y = ys[iy], .r = light, .g = light, .b = light};
+            varena[vused++] = MakeVtxUv(
+                &at, false, 0xFF, (float)x * SIDES_W / (float)picture.w,
+                (float)y * SIDES_H / (float)picture.h);
+        }
+    }
+    FlushBatch();
+    state_valid = false;
+}
+
+int Psyz_3dsSetSides(int inner, int outer) {
+    if ((inner || outer) && ((!is_init && !InitPlatform()) || !InitSides())) {
+        LOG_ONCE("no memory for the sides");
+        sides_inner = sides_outer = 0;
+        return -1;
+    }
+    sides_inner = CLAMP(inner, 0, 255);
+    sides_outer = CLAMP(outer, 0, 255);
+    return 0;
+}
+
+void Psyz_3dsCutSides(void) { sides_there = false; }
+
+PsyzRect Psyz_3dsUpperArea(void) {
+    int x, y, w, h;
+    PresentRect(&x, &y, &w, &h);
+    return Psyz_RectFromSize(x, y, w, h);
 }
 
 static void PresentTop(bool rgb24) {
@@ -2689,23 +2929,33 @@ static void PresentTop(bool rgb24) {
         }
         return;
     }
+    Area to = {0}, from = DisplayArea(rgb24);
+    int tex = rgb24 ? TEX_RGB24 : TEX_VRAM;
+    PresentRect(&to.x, &to.y, &to.w, &to.h);
+    if (instead >= 0 && layers[instead].rt) {
+        from.x = from.y = 0;
+        tex = TEX_LAYER - instead;
+    }
+    const bool sides = display_enabled && (sides_inner || sides_outer) &&
+                       (to.w < TOP_W || to.h < TOP_H);
+    if (sides) {
+        UpdateSides(tex, from);
+    } else {
+        sides_there = false;
+    }
     FlushBatch();
     C3D_RenderTargetClear(top_rt, C3D_CLEAR_ALL, 0x000000FF, 0);
     DrawOnScreen(top_rt, &proj_top); // also when only the clear is shown
     if (display_enabled) {
-        Area to;
-        PresentRect(&to.x, &to.y, &to.w, &to.h);
-        if (instead >= 0 && layers[instead].rt) {
-            const Area from = {0, 0, game_w, ShownLines()};
-            DrawState s = {0};
-            s.tex = (s8)(TEX_LAYER - instead);
-            s.raw = true;
-            s.pass = PASS_ALL;
-            s.linear = to.w != from.w || to.h != from.h;
-            DrawQuad(&s, from, to);
-        } else {
-            DrawDisplay(rgb24, to);
+        if (sides) {
+            DrawSides(to);
         }
+        DrawState s = {0};
+        s.tex = (s8)tex;
+        s.raw = true;
+        s.pass = PASS_ALL;
+        s.linear = to.w != from.w || to.h != from.h;
+        DrawQuad(&s, from, to);
     }
 }
 
