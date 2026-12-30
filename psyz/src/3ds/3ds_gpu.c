@@ -3565,7 +3565,10 @@ static void ExitLater(void) {
         gspSetEventCallback(GSPGPU_EVENT_PPF, NULL, NULL, false);
         later.stop = true;
         LightEvent_Signal(&later.waits);
-        LightEvent_Wait(&later.stopped);
+        // it may wait for a vblank, and without the GPU there is none
+        if (LightEvent_WaitTimeout(&later.stopped, 100000000)) {
+            return;
+        }
         threadJoin(later.thread, U64_MAX);
         threadFree(later.thread);
     }
