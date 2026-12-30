@@ -23,8 +23,8 @@ jobs:
           sudo apt-get install build-essential cmake ninja-build libsdl2-dev libxtst-dev mesa-vulkan-drivers
       - name: Clone repo
         uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - name: Fetch the submodules this job builds with
+        run: git submodule update --init --depth 1 external/SDL
       - name: ztest self-test
         run: make -C ztest test-native
       - name: Test PsyZ
@@ -51,8 +51,8 @@ jobs:
     steps:
       - name: Clone repo
         uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - name: Fetch the submodules this job builds with
+        run: git submodule update --init --depth 1 external/SDL
       - name: Test PsyZ
         working-directory: psyz/
         run: make test-linux32
@@ -79,8 +79,8 @@ jobs:
     steps:
       - name: Clone repo
         uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - name: Fetch the submodules this job builds with
+        run: git submodule update --init --depth 1 external/SDL
       - name: ztest self-test (${{ matrix.compiler.name }}, ${{ matrix.arch }})
         run: |
           cmake -S ztest -B ztest/build/win -A ${{ matrix.arch }} ${{ matrix.compiler.toolset }}
@@ -112,8 +112,8 @@ jobs:
         run: brew install cmake ninja sdl2
       - name: Clone repo
         uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - name: Fetch the submodules this job builds with
+        run: git submodule update --init --depth 1 external/SDL
       - name: ztest self-test
         run: make -C ztest test-native
       - name: Test PsyZ
@@ -145,8 +145,6 @@ jobs:
             libsdl2-ttf-2.0-0 libsdl2-2.0-0 libopengl0 libminiupnpc21 libzstd1
       - name: Clone repo
         uses: actions/checkout@v4
-        with:
-          submodules: recursive
       - name: Install PSP toolchain
         run: |
           curl -sSfL -o pspdev.tar.gz \
@@ -226,8 +224,8 @@ jobs:
     steps:
       - name: Clone repo
         uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - name: Fetch the submodules this job builds with
+        run: git submodule update --init --depth 1 external/SDL
       - name: Configure iOS GPU sample
         run: |
           cmake -S samples/gpu_hello -B build-ios -G Xcode \
