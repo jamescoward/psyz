@@ -629,6 +629,38 @@ int Psyz_3dsShowLayerAbove(int layer, int x, int y);
 int Psyz_3dsShowLayerInstead(int layer);
 
 /**
+ * @brief Show the PS1's display area on the upper screen now
+ *
+ * VSync does so when the program calls it next, which can be more than a
+ * vblank from now if it has work to do first. This doesn't wait for a vblank.
+ */
+void Psyz_3dsPresentNow(void);
+
+/**
+ * @brief Draw a picture for the upper screen now, and show it at a later vblank
+ *
+ * As with Psyz_3dsShowLayerInstead, but it shows at that vblank also when the
+ * program is busy then, or at the first one after the GPU is done with it. From
+ * now on VSync leaves the upper screen alone, until Psyz_3dsPresentNow or
+ * Psyz_3dsForgetLater. The first call takes 563 KB of linear memory.
+ *
+ * @param layer The layer that it shows, which can be drawn to again after this
+ * @param vblank The first one that has it, as VSync(-1) counts them. What
+ * Psyz_3dsPresentNow shows is there from VSync(-1) + 1 on
+ * @return 0 on success, -1 if there is no memory for it, nothing was drawn to
+ * the layer, the upper screen keeps its picture or the display is off
+ */
+int Psyz_3dsPresentLater(int layer, unsigned int vblank);
+
+/**
+ * @brief Have the next VSync draw the upper screen again, as usual
+ *
+ * @return How many vblanks after its time Psyz_3dsPresentLater's picture was
+ * there, or -1 if there was none or it didn't show
+ */
+int Psyz_3dsForgetLater(void);
+
+/**
  * @brief Fill what the picture leaves free on the upper screen
  *
  * It gets the picture's own edges, mirrored and so much blurred that nothing

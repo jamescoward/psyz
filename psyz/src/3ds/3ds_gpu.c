@@ -150,6 +150,12 @@ static C3D_BufInfo buf_info;
 static C3D_Tex vram_tex; // the PS1 VRAM, render target, in VRAM
 static C3D_RenderTarget* vram_rt;
 static C3D_RenderTarget* top_rt;
+// P3P3DS's transfer flags: RGBA8 target to the RGB8 top screen
+#define TOP_TRANSFER                                                           \
+    (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) |                     \
+     GX_TRANSFER_RAW_COPY(0) | GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |  \
+     GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) |                            \
+     GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
 static C3D_RenderTarget* bottom_rt; // made on first use, as is panel_tex
 static C3D_Tex panel_tex;
 static C3D_Tex stage_tex;  // blocks on their way to vram_tex, linear memory
@@ -245,6 +251,26 @@ static Area above_area;  // of Psyz_3dsDrawAbove's picture, which has no size
 static C3D_Tex held_tex; // made on first use
 static bool held_copied; // it has the picture that is kept now
 static int instead = -1; // the layer shown in place of the display area, or -1
+
+// A picture for the upper screen that a thread of ours shows at its vblank,
+// whatever the program is doing then (Psyz_3dsPresentLater). It has buffers of
+// its own: gfx's two are for the pictures that citro3d shows.
+enum { LATER_NONE, LATER_WAITS, LATER_SHOWN };
+static struct {
+    u8* pixels[2];
+    int buffer; // the one it is in
+    volatile int state;
+    volatile bool drawn; // the GPU is done with it
+    volatile int copy;   // it ends with this one of the frame's copies, or 0
+    volatile u32 vblank; // from which on it is to be seen
+    volatile u32 seen;   // and is
+    LightLock lock;
+    LightEvent waits, stopped;
+    volatile bool stop;
+    Thread thread;
+} later;
+static volatile int copies_done; // in this frame, by the GPU
+static int unshown;              // VSyncs since the upper screen was drawn
 
 // The sides (Psyz_3dsSetSides): what the picture leaves free on the top screen
 // shows the picture's edges mirrored, much blurred. The picture is shrunk to a
@@ -365,6 +391,7 @@ static u32 stats_window_frames;
 // ===== frame and batch management =====
 
 static void ApplyScissor(int x0, int y0, int x1, int y1);
+static void ExitLater(void);
 static void ApplyState(const DrawState* s);
 
 // Writes the CPU's cache out to memory before the GPU reads it, with the
@@ -463,6 +490,7 @@ static void BeginFrame(void) {
     u64 t0 = svcGetSystemTick();
     C3D_FrameBegin(0); // waits for the GPU to finish the previous frame
     fs.begin_wait += svcGetSystemTick() - t0;
+    copies_done = 0;
     frame_open = true;
     frame_id++;
     Tc_BeginFrame(&tc, frame_id);
@@ -1116,14 +1144,7 @@ static bool InitPlatform(void) {
         ERRORF("not enough memory for the renderer");
         return false;
     }
-    // P3P3DS's transfer flags: RGBA8 target to the RGB8 top screen
-    C3D_RenderTargetSetOutput(
-        top_rt, GFX_TOP, GFX_LEFT,
-        GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) |
-            GX_TRANSFER_RAW_COPY(0) |
-            GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |
-            GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) |
-            GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
+    C3D_RenderTargetSetOutput(top_rt, GFX_TOP, GFX_LEFT, TOP_TRANSFER);
     Tc_Init(&tc, pixels, n_places);
     InitDitherTexture();
     MakeVramProjection();
@@ -1147,6 +1168,7 @@ void Psyz_3dsGpuShutdown(void) {
     EndFrame();
     C3D_FrameBegin(0); // wait for the GPU
     C3D_FrameEnd(0);
+    ExitLater();
     C3D_RenderTargetDelete(top_rt);
     if (bottom_rt) {
         C3D_RenderTargetDelete(bottom_rt);
@@ -3227,7 +3249,8 @@ static void CopySides(int from, int to) {
 // its brightness, so a fade or a flash comes through at once. All of it is
 // adding and taking off, which stops at black and at white.
 static void UpdateSides(int tex, Area from) {
-    enum { PACE = 3 }; // of 255, for each picture that is presented
+    enum { PACE = 3 }; // of 255, for each VSync
+    const u8 pace = (u8)(PACE * CLAMP(unshown, 1, 8));
     // pairs of pixels, so that each of the picture's counts
     const float step_x = (float)from.w / SIDES_W;
     const float step_y = (float)from.h / SIDES_H;
@@ -3251,7 +3274,7 @@ static void UpdateSides(int tex, Area from) {
         return;
     }
     // A step from the last ones: the difference times 64, which is white from 4
-    // on, times PACE / 255. A difference of 1 still makes a step of 1.
+    // on, times pace / 255. A difference of 1 still makes a step of 1.
     CopySides(SIDES_SHOWN, SIDES_SPARE);
     for (int less = 0; less < 2; less++) {
         BeginSidesPass(SIDES_GOAL, SIDES_SHOWN,
@@ -3265,7 +3288,7 @@ static void UpdateSides(int tex, Area from) {
                 SidesStage(stage, GPU_PREVIOUS, GPU_PREVIOUS, GPU_REPLACE, 0),
                 C3D_RGB, GPU_TEVSCALE_4);
         }
-        SidesStage(3, GPU_PREVIOUS, GPU_CONSTANT, GPU_MODULATE, PACE);
+        SidesStage(3, GPU_PREVIOUS, GPU_CONSTANT, GPU_MODULATE, pace);
         EndSidesPass();
     }
     // and what they are still darker than 3/4 of the picture, or brighter than
@@ -3431,6 +3454,7 @@ static void PresentTop(bool rgb24) {
         s.linear = to.w != from.w || to.h != from.h;
         DrawQuad(&s, from, to);
     }
+    unshown = 0;
 }
 
 static void PresentBottom(bool rgb24) {
@@ -3460,9 +3484,153 @@ static void PresentBottom(bool rgb24) {
     lower_dirty = false;
 }
 
+// ===== a picture at its own time =====
+
+// Shows the later picture when its vblank is the next and the GPU is done.
+static void ShowLater(void) {
+    LightLock_Lock(&later.lock);
+    if (later.state == LATER_WAITS && later.drawn &&
+        (s32)(C3D_FrameCounter(0) + 1 - later.vblank) >= 0 &&
+        gspHasGpuRight()) {
+        // as gfx.c does it, for a picture in linear memory without 3D
+        const u8* pixels = later.pixels[later.buffer];
+        gspPresentBuffer(
+            GFX_TOP, (unsigned)later.buffer, pixels, pixels, TOP_H * 3,
+            (u32)gfxGetScreenFormat(GFX_TOP) | 1 << 6 | 1 << 8);
+        later.seen = C3D_FrameCounter(0) + 1;
+        later.state = LATER_SHOWN;
+    }
+    LightLock_Unlock(&later.lock);
+}
+
+// At the end of each copy, on the thread that libctru has for GSP's events.
+static void OnCopied(void* unused) {
+    (void)unused;
+    if (++copies_done == later.copy) {
+        later.copy = 0;
+        later.drawn = true;
+        ShowLater();
+    }
+}
+
+static void LaterThread(void* unused) {
+    (void)unused;
+    while (!later.stop) {
+        LightEvent_Wait(&later.waits);
+        while (!later.stop && later.state == LATER_WAITS) {
+            ShowLater();
+            if (later.state == LATER_WAITS) {
+                gspWaitForVBlank();
+            }
+        }
+    }
+    LightEvent_Signal(&later.stopped);
+}
+
+static bool InitLater(void) {
+    if (later.thread) {
+        return true;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (!later.pixels[i]) {
+            later.pixels[i] = linearAlloc(TOP_W * TOP_H * 3);
+        }
+    }
+    if (!later.pixels[0] || !later.pixels[1] ||
+        gfxGetScreenFormat(GFX_TOP) != GSP_BGR8_OES) {
+        return false;
+    }
+    LightLock_Init(&later.lock);
+    LightEvent_Init(&later.waits, RESET_ONESHOT);
+    LightEvent_Init(&later.stopped, RESET_ONESHOT);
+    later.stop = false;
+    // before the program's thread on its core, and after GSP's events (0x1A)
+    later.thread = threadCreate(LaterThread, NULL, 4 * 1024, 0x1B, -2, false);
+    if (later.thread) {
+        gspSetEventCallback(GSPGPU_EVENT_PPF, OnCopied, NULL, false);
+    }
+    return later.thread != NULL;
+}
+
+int Psyz_3dsForgetLater(void) {
+    int late = -1;
+    if (later.thread) {
+        LightLock_Lock(&later.lock);
+        if (later.state == LATER_SHOWN) {
+            late = (int)(later.seen - later.vblank);
+        }
+        later.state = LATER_NONE;
+        LightLock_Unlock(&later.lock);
+    }
+    return late;
+}
+
+static void ExitLater(void) {
+    if (later.thread) {
+        Psyz_3dsForgetLater();
+        gspSetEventCallback(GSPGPU_EVENT_PPF, NULL, NULL, false);
+        later.stop = true;
+        LightEvent_Signal(&later.waits);
+        // it may wait for a vblank, and without the GPU there is none
+        if (LightEvent_WaitTimeout(&later.stopped, 100000000)) {
+            return;
+        }
+        threadJoin(later.thread, U64_MAX);
+        threadFree(later.thread);
+    }
+    for (int i = 0; i < 2; i++) {
+        linearFree(later.pixels[i]);
+    }
+    memset(&later, 0, sizeof(later));
+}
+
+int Psyz_3dsPresentLater(int layer, unsigned int vblank) {
+    if (layer < 0 || layer >= PSYZ_3DS_LAYERS || !layers[layer].rt ||
+        top_held || !display_enabled || !InitLater()) {
+        return -1;
+    }
+    Psyz_3dsForgetLater();
+    if (copies == MAX_COPIES) {
+        SyncGpu();
+    }
+    BeginFrame();
+    const int before = instead;
+    instead = layer;
+    PresentTop(false);
+    instead = before;
+    FlushTextures();
+    C3D_FrameSplit(GX_CMDLIST_FLUSH);
+    later.buffer ^= 1;
+    C3D_SyncDisplayTransfer(
+        (ctru_u32*)top_rt->frameBuf.colorBuf, GX_BUFFER_DIM(TOP_H, TOP_W),
+        (ctru_u32*)later.pixels[later.buffer], GX_BUFFER_DIM(TOP_H, TOP_W),
+        TOP_TRANSFER);
+    top_rt->used = false; // or citro3d shows it as soon as it is drawn
+    later.vblank = vblank;
+    later.drawn = false;
+    later.copy = ++copies;
+    later.state = LATER_WAITS;
+    EndFrame();
+    LightEvent_Signal(&later.waits);
+    return 0;
+}
+
 static void Present(void) {
     if (top_held && !hold_top && display_enabled) {
         top_held = false; // the PS1 shows a picture again
+    }
+    if (later.state != LATER_NONE) {
+        if (!top_held && display_enabled) {
+            // the upper screen has its picture, or will get it
+            if (lower_mode != PSYZ_3DS_LOWER_LOG &&
+                (lower_dirty || lower_mode == PSYZ_3DS_LOWER_DISPLAY)) {
+                BeginFrame();
+                PresentBottom(false);
+            }
+            EndFrame();
+            return;
+        }
+        Psyz_3dsForgetLater();
     }
     bool rgb24 = display_rgb24 && display_enabled && UpdateRgb24();
     BeginFrame();
@@ -3477,6 +3645,13 @@ static void Present(void) {
     PresentTop(rgb24);
     PresentBottom(rgb24);
     EndFrame();
+}
+
+void Psyz_3dsPresentNow(void) {
+    if (is_init || InitPlatform()) {
+        Psyz_3dsForgetLater();
+        Present();
+    }
 }
 
 // ===== statistics =====
@@ -3565,6 +3740,7 @@ int Psyz_VideoVSync(int mode) {
     }
     u64 waits_before = fs.begin_wait + fs.sync_wait;
     u64 cpu = now - fs.vsync_tick;
+    unshown++;
     Present();
     Psyz_3dsPollSystem();
     u64 t0 = svcGetSystemTick();

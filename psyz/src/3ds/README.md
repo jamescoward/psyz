@@ -95,10 +95,18 @@ picture of the program's own between two of the game's. `Psyz_3dsBeginLayerOnce`
 draws to a layer at once and keeps nothing, for such a picture that is never the
 same twice.
 
+**Pictures at their own time.** VSync puts the display area on the top screen, so
+a game that flips and then works for two vblanks shows its picture late.
+`Psyz_3dsPresentNow` shows it at once. `Psyz_3dsPresentLater` draws a layer into a
+framebuffer of its own right away, and a thread shows it at the vblank that it is
+for, whatever the game is doing then. So pictures come evenly as long as all the
+work for them fits in the time that they last. Its two framebuffers take 563 KB of
+linear memory, from the first use on.
+
 **The sides.** `Psyz_3dsSetSides` fills what the picture leaves free on the top
 screen with the picture's own edges, mirrored and much blurred. At each VSync the
 GPU shrinks the picture to 64x32, blurs that, and has the last sides follow it at
-a limited pace. (That was simpler with the blend equations MIN and MAX, but
+a limited pace, for each VSync. (That was simpler with the blend equations MIN and MAX, but
 Azahar 2127.1 applies those one draw late with OpenGL.) The three small textures
 take 24 KB of video memory, from the first use on. `Psyz_3dsCutSides` is for a
 cut to another scene, and `Psyz_3dsUpperArea` tells which part of the screen the
