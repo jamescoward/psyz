@@ -104,6 +104,19 @@ take 24 KB of video memory, from the first use on. `Psyz_3dsCutSides` is for a
 cut to another scene, and `Psyz_3dsUpperArea` tells which part of the screen the
 picture covers.
 
+**Wide frames.** `Psyz_WideSetFrame` has a frame of VRAM, such as one of a game's
+two buffers, drawn as the middle of a 400x240 picture, one pixel for one: what the
+game draws past the frame's edges shows, and the picture covers the whole top
+screen. Each primitive is drawn once, to that picture. Its middle is copied to VRAM
+when something reads it there (a texture page, `MoveImage`, `StoreImage`), and only
+the 16x16 blocks that were drawn since. What a game ends at the frame's edge on
+purpose, such as a flash over the screen, is the program's to carry on: it sees
+every primitive first (`Psyz_WideSetHook`), and can add others, also ones that
+sample a wide picture (`Psyz_WideQuads`). Each frame takes 256 KB of video memory,
+and as much again the first time that a picture is drawn to itself.
+`Psyz_3dsBeginLayerWide` makes a layer of that kind. On a PC the software renderer
+draws such pictures too, beside the frame in VRAM, so that the two can be compared.
+
 **HOME and sleep.** HOME opens the HOME Menu at the game's next VSync; closing
 the program from there ends it. While the HOME Menu is open or the console
 sleeps, no time passes for the PS1: the root counters and the vblank
