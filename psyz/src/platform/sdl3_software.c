@@ -853,8 +853,13 @@ static bool WideMoveRect(int sx, int sy, int dx, int dy, int w, int h) {
             continue;
         }
         for (int j = y0; j < y1; j++) {
-            memcpy(&to->pixels[j * VRAM_W + x0], &from->pixels[j * VRAM_W + x0],
-                   (size_t)(x1 - x0) * sizeof(u16));
+            const u16* src = &from->pixels[j * VRAM_W];
+            u16* dst = &to->pixels[j * VRAM_W];
+            for (int k = x0; k < x1; k++) {
+                if (!preserve_masked || !(dst[k] & 0x8000)) {
+                    dst[k] = src[k] | (set_mask_bit ? 0x8000 : 0);
+                }
+            }
         }
         return true;
     }
