@@ -506,6 +506,30 @@ int Psyz_3dsShowLayerAbove(int layer, int x, int y);
 int Psyz_3dsShowLayerInstead(int layer);
 
 /**
+ * @brief Fill what the picture leaves free on the upper screen
+ *
+ * It gets the picture's own edges, mirrored and so much blurred that nothing
+ * in them can be made out. It follows the picture's fades and flashes, but
+ * takes a few vblanks to follow what is smaller. It is black where the picture
+ * is black, without a display, and at first. Nothing is drawn with both at 0.
+ *
+ * @param inner Its brightness beside the picture, 255 for the picture's own
+ * @param outer Its brightness at the screen's edges
+ * @return 0 on success, -1 if there is no memory for it
+ */
+int Psyz_3dsSetSides(int inner, int outer);
+
+/**
+ * @brief Have the next picture change the sides at once
+ *
+ * For a cut to another scene.
+ */
+void Psyz_3dsCutSides(void);
+
+/** @brief The part of the 400x240 upper screen that the picture covers */
+PsyzRect Psyz_3dsUpperArea(void);
+
+/**
  * @brief Draw a picture over the layer that Psyz_3dsShowLayerAbove shows
  *
  * For something that changes often in front of a layer that doesn't, and that
