@@ -28,5 +28,8 @@ typedef struct {
 extern const DrawBackend software_rasterizer;
 void SoftwareRasterizer_Reset(void);
 const u16* SoftwareRasterizer_GetVram(void);
+int SoftwareRasterizer_SetWide(int index, int x, int y, int w, int h);
+// The picture of a wide frame, or of the one at (x, y) when index is -1.
+unsigned char* SoftwareRasterizer_CaptureWide(int index, int x, int y);
 
 #endif

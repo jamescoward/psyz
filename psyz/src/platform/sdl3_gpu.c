@@ -1977,6 +1977,16 @@ int Psyz_VideoSetSoftwareRenderer(int on) {
     return 0;
 }
 
+int Psyz_WideSetFrame(int index, int x, int y, int w, int h) {
+    return software ? SoftwareRasterizer_SetWide(index, x, y, w, h) : -1;
+}
+
+unsigned char* Psyz_WideAllocCaptured(int index) {
+    return software ? SoftwareRasterizer_CaptureWide(
+                          index, display_area.x, display_area.y)
+                    : NULL;
+}
+
 void Draw_StoreImage(PS1_RECT* rect, u_long* p) {
     if (software) {
         software_rasterizer.store_image(rect, p);
