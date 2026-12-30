@@ -84,6 +84,7 @@ static const devoptab_t* console_dev; // the bottom screen console
 
 static void FlushStdoutLine(void);
 static void WatchSuspend(void);
+static LightEvent clock_runs; // signaled but while the PS1's clock is stopped
 
 // The interrupt thread, whose stack is in the heap. libctru gives the heap back
 // before the process ends, and a thread that wakes up in between crashes.
@@ -104,6 +105,8 @@ static void StopIrqThread(void) {
         return;
     }
     Psyz_KernelStopIrqThread();
+    // closed from the HOME Menu, the program may get no APTHOOK_ONRESTORE
+    LightEvent_Signal(&clock_runs);
     // It may wait for a lock that this thread holds, so not for ever. A
     // timeout is a positive result, which R_SUCCEEDED takes for success.
     if (threadJoin(irq_thread, 1000000000ULL) != 0) {
@@ -283,7 +286,8 @@ int Psyz_QuitRequested(void) {
 // sound driver, its timers) while it is paused. The HOME Menu also opens
 // inside aptMainLoop, which VSync calls on the game's thread, so the game's
 // own code waits there too. NDSP pauses its channels by itself, and the audio
-// thread then waits for a buffer to come back.
+// thread then waits for a buffer to come back. Psyz_OsBellWait holds a thread
+// that waits for a time, which can't come, so that nothing polls meanwhile.
 static aptHookCookie apt_cookie;
 static LightLock clock_lock;
 // suspends and sleeps not yet ended, and the tick at which the first began
@@ -293,31 +297,41 @@ static u64 pause_start;
 static u64 paused_ticks;
 static u64 paused_ticks_shown;
 
-static void OnAptEvent(APT_HookType type, void* param) {
-    (void)param;
+void Psyz_3dsPause(int on) {
     LightLock_Lock(&clock_lock);
-    switch (type) {
-    case APTHOOK_ONSUSPEND:
-    case APTHOOK_ONSLEEP:
+    if (on) {
         if (pause_depth++ == 0) {
             pause_start = svcGetSystemTick();
+            LightEvent_Clear(&clock_runs);
         }
-        break;
-    case APTHOOK_ONRESTORE:
-    case APTHOOK_ONWAKEUP:
+    } else if (pause_depth > 0 && --pause_depth == 0) {
         // a suspend can end with a wake-up and a restore both
-        if (pause_depth > 0 && --pause_depth == 0) {
-            paused_ticks += svcGetSystemTick() - pause_start;
-        }
-        break;
-    default:
-        break;
+        paused_ticks += svcGetSystemTick() - pause_start;
+        LightEvent_Signal(&clock_runs);
     }
     LightLock_Unlock(&clock_lock);
 }
 
+static void OnAptEvent(APT_HookType type, void* param) {
+    (void)param;
+    switch (type) {
+    case APTHOOK_ONSUSPEND:
+    case APTHOOK_ONSLEEP:
+        Psyz_3dsPause(1);
+        break;
+    case APTHOOK_ONRESTORE:
+    case APTHOOK_ONWAKEUP:
+        Psyz_3dsPause(0);
+        break;
+    default:
+        break;
+    }
+}
+
 static void WatchSuspend(void) {
     LightLock_Init(&clock_lock);
+    LightEvent_Init(&clock_runs, RESET_STICKY);
+    LightEvent_Signal(&clock_runs);
     aptHook(&apt_cookie, OnAptEvent, NULL);
 }
 
@@ -386,6 +400,7 @@ void Psyz_OsBellWait(void* bell, uint32_t timeout_us) {
     if (timeout_us == PSYZ_OS_FOREVER) {
         LightEvent_Wait((LightEvent*)bell);
     } else {
+        LightEvent_Wait(&clock_runs);
         LightEvent_WaitTimeout((LightEvent*)bell, (s64)timeout_us * 1000);
     }
 }
