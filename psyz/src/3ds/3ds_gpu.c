@@ -404,9 +404,28 @@ static void FlushCache(const void* p, u32 size) {
     }
 }
 
+// The PICA200 drops a triangle whole that has a corner further right than this
+// in the target (seen on a console; Azahar draws it).
+#define MAX_X 1023
+
+#ifdef PSYZ_3DS_LIKE_CONSOLE
+// For a build that is tried in Azahar: drops what the console would.
+static void DropLikeConsole(void) {
+    for (int i = batch_first; i + 3 <= vused; i += 3) {
+        Vtx* v = &varena[i];
+        if (MAX(v[0].x, MAX(v[1].x, v[2].x)) >= (MAX_X + 1) * SUBPX) {
+            v[0] = v[1] = v[2];
+        }
+    }
+}
+#endif
+
 static void DrawBatch(void) {
     int n = vused - batch_first;
     if (n > 0) {
+#ifdef PSYZ_3DS_LIKE_CONSOLE
+        DropLikeConsole();
+#endif
         C3D_DrawArrays(GPU_TRIANGLES, batch_first, n);
         cmdbuf_low = C3D_GetCmdBufUsage() >= 0.9f;
         fs.draw_calls++;
@@ -1430,6 +1449,39 @@ static void AllocStage(int n, int* x, int* y) {
     stage_x += n;
 }
 
+// Room for EmitUpright.
+#define UPRIGHT 12
+
+// Two triangles for the upright rectangle with these corners: top left, top
+// right, bottom left, bottom right. One that ends at VRAM's right edge gets its
+// last column on its own, which stops just short of the edge but after the
+// middle of the pixels: the console would drop it otherwise, see MAX_X.
+static void EmitUpright(const PVert* q, u8 a) {
+    static const u8 corners[6] = {0, 1, 2, 1, 3, 2};
+    Vtx v[4];
+    for (int i = 0; i < 4; i++) {
+        v[i] = MakeVtx(&q[i], false, a);
+    }
+    if (v[1].x > MAX_X * SUBPX) {
+        Vtx last[4] = {v[0], v[1], v[2], v[3]};
+        for (int i = 0; i < 4; i++) {
+            const int x = i & 1 ? (MAX_X + 1) * SUBPX - 1 : MAX_X * SUBPX;
+            last[i].u += (float)(x - last[i].x) / SUBPX;
+            last[i].x = (s16)x;
+        }
+        for (int i = 0; i < 6; i++) {
+            varena[vused++] = last[corners[i]];
+        }
+        v[1] = last[0];
+        v[3] = last[2];
+    }
+    if (v[0].x < v[1].x) {
+        for (int i = 0; i < 6; i++) {
+            varena[vused++] = v[corners[i]];
+        }
+    }
+}
+
 // Gets ready for EmitCopy from tex to a layer, or to VRAM with NULL: a copy,
 // not a draw, so no draw area. masked: the mask settings apply.
 static void BeginCopy(Layer* to, int tex, bool masked) {
@@ -1455,21 +1507,14 @@ static void EmitCopy(int x0, int y0, int x1, int y1, int du, int dv) {
         q[i].v = q[i].y + dv;
         q[i].r = q[i].g = q[i].b = 0xFF;
     }
-    Vtx* out = &varena[vused];
-    out[0] = MakeVtx(&q[0], false, 0xFF);
-    out[1] = MakeVtx(&q[1], false, 0xFF);
-    out[2] = MakeVtx(&q[2], false, 0xFF);
-    out[3] = MakeVtx(&q[1], false, 0xFF);
-    out[4] = MakeVtx(&q[3], false, 0xFF);
-    out[5] = MakeVtx(&q[2], false, 0xFF);
-    vused += 6;
+    EmitUpright(q, 0xFF);
 }
 
 // Copies columns x0 to x1 (inclusive) of the given pixel rows of n blocks side
 // by side from the shadow to the render target.
 static void UploadBlocks(int bx, int by, int n, int x0, int x1, unsigned rows) {
     int cx, cy;
-    Reserve(TC_VBLOCK / 2 * 6); // at most every other row starts a run
+    Reserve(TC_VBLOCK / 2 * UPRIGHT); // at most every other row starts a run
     AllocStage(n, &cx, &cy);
     for (int j = 0; j < TC_VBLOCK; j += 8) {
         if (!(rows >> j & 0xFF)) {
@@ -1653,7 +1698,7 @@ static void SyncWide(int x0, int y0, int x1, int y1) {
                 const int vy0 = f.y + by * TC_VBLOCK;
                 const int vy1 = f.y + MIN(end * TC_VBLOCK, f.h);
                 UploadStale(vx0, vy0, vx1 - 1, vy1 - 1);
-                Reserve(6);
+                Reserve(UPRIGHT);
                 BeginCopy(NULL, TEX_WIDE - i, false);
                 EmitCopy(
                     vx0, vy0, vx1, vy1, WideLeft(&f) - f.x, WideTop(&f) - f.y);
@@ -1678,7 +1723,7 @@ static void WideTakeRect(int x, int y, int w, int h) {
         }
         const int dx = f->x - WideLeft(f), dy = f->y - WideTop(f);
         UploadStale(x0 + dx, y0 + dy, x1 + dx - 1, y1 + dy - 1);
-        Reserve(6);
+        Reserve(UPRIGHT);
         BeginCopy(&wide[i].layer, TEX_VRAM, false);
         EmitCopy(x0, y0, x1, y1, dx, dy);
         NoteWide(i, x0, y0, x1 - 1, y1 - 1, true);
@@ -1705,7 +1750,7 @@ static bool WideMoveRect(int sx, int sy, int dx, int dy, int w, int h) {
             Draw_MoveImage(&below, (unsigned)dx, (unsigned)(dy + h - more));
         }
         ToWide(a, &x0, &y0, &x1, &y1, true);
-        Reserve(6);
+        Reserve(UPRIGHT);
         BeginCopy(&wide[to].layer, TEX_WIDE - from, true);
         EmitCopy(x0, y0, x1, y1, 0, 0);
         NoteWideDraw(to, x0, y0, x1 - 1, y1 - 1);
@@ -2017,10 +2062,6 @@ static inline void EndPrim(const DrawState* passes, int n, int count) {
         AddPasses(passes, n, count);
     }
 }
-
-// The PICA200 drops a triangle whole that has a corner further right than this
-// in the target (seen on a console; Azahar draws it).
-#define MAX_X 1023
 
 // Cuts the count vertices of whole triangles at varena[vused] there, when one
 // goes further, and draws them.
@@ -2670,7 +2711,7 @@ static void FillRow(u16* p, u16 color, int w) {
 // whatever the draw area.
 static void FillTarget(
     Layer* to, int x0, int y0, int x1, int y1, u_char r, u_char g, u_char b) {
-    Reserve(6);
+    Reserve(UPRIGHT);
     UseTarget(to);
     ApplyScissor(x0, y0, x1 - 1, y1 - 1);
     DrawState s = {0};
@@ -2689,14 +2730,7 @@ static void FillTarget(
         q[i].g = (u8)(g & 0xF8);
         q[i].b = (u8)(b & 0xF8);
     }
-    Vtx* out = &varena[vused];
-    out[0] = MakeVtx(&q[0], false, TC_ALPHA_OPAQUE);
-    out[1] = MakeVtx(&q[1], false, TC_ALPHA_OPAQUE);
-    out[2] = MakeVtx(&q[2], false, TC_ALPHA_OPAQUE);
-    out[3] = MakeVtx(&q[1], false, TC_ALPHA_OPAQUE);
-    out[4] = MakeVtx(&q[3], false, TC_ALPHA_OPAQUE);
-    out[5] = MakeVtx(&q[2], false, TC_ALPHA_OPAQUE);
-    vused += 6;
+    EmitUpright(q, TC_ALPHA_OPAQUE);
 }
 
 // Fills the rectangle of VRAM in the wide frames. Returns true when that was
@@ -2841,7 +2875,7 @@ void Draw_MoveImage(RECT* rect, unsigned int x, unsigned int y) {
                 // by way of page_tex: the tiles around it, then its pixels
                 const int x0 = src_x & ~7, y0 = src_y & ~7;
                 const int x1 = (src_x + w + 7) & ~7, y1 = (src_y + h + 7) & ~7;
-                Reserve(6);
+                Reserve(UPRIGHT);
                 GpuCopy(&vram_tex, &page_tex, x0, y0, x0, y0, x1 - x0, y1 - y0);
                 BeginCopy(NULL, TEX_COPY, true);
                 EmitCopy(dst_x, dst_y, dst_x + w, dst_y + h, src_x - dst_x,

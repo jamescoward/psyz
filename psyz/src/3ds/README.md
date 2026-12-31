@@ -192,6 +192,11 @@ many bytes in debug builds; release builds are unchanged.
   which texels are transparent, and every primitive takes two passes. One copy
   takes a whole picture: games draw it in strips with a page each. With a texture
   window or the mask check on, the page is read back and decoded.
+* **The right edge of VRAM.** The PICA200 drops a triangle whole that has a
+  corner too far to the right of the target, and Azahar draws it. Polygons are
+  cut there, and copies and fills that end at x 1024 get their last column on
+  its own. Compile psyz with `PSYZ_3DS_LIKE_CONSOLE` defined to have such
+  triangles dropped in Azahar too.
 * **Fixed-function emulation.** Semi-transparency, the mask bit, dithering
   and texture modulation are built from the texture combiner, the alpha test
   and blending. See the comments in `3ds_gpu.c`.
