@@ -1,13 +1,5 @@
 export const samples = [
   {
-    id: 'gte-diffuse',
-    category: 'GTE',
-    title: 'Diffuse',
-    description: 'Colorful GTE transform test.',
-    help: 'Use the Z / X / S / D keys to rotate.',
-    previewFrame: 30
-  },
-  {
     id: 'gs-cube',
     category: 'LIBGS / GTE',
     title: 'Cube',
