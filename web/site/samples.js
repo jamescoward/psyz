@@ -1,26 +1,10 @@
 export const samples = [
   {
-    id: 'gte-diffuse',
-    category: 'GTE',
-    title: 'Diffuse',
-    description: 'Colorful GTE transform test.',
-    help: 'Use the Z / X / S / D keys to rotate.',
-    previewFrame: 30
-  },
-  {
     id: 'gs-cube',
     category: 'LIBGS / GTE',
     title: 'Cube',
     description: 'A rotating 3D cube.',
     help: 'No controls.',
-    previewFrame: 45
-  },
-  {
-    id: 'gpu-balls',
-    category: 'GPU',
-    title: 'Balls',
-    description: 'Infinite balls benchmark.',
-    help: 'Q: pause, Up: increase balls, Down: decrease balls',
     previewFrame: 45
   },
   {

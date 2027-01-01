@@ -26,8 +26,8 @@ that is unset.
 ```sh
 # a sample
 cmake -G Ninja -DCMAKE_TOOLCHAIN_FILE=$PWD/psyz/src/3ds/3ds.cmake \
-      -S samples/gpu_balls -B build/3ds-balls
-cmake --build build/3ds-balls            # -> build/3ds-balls/balls.3dsx
+      -S samples/gpu_shapes -B build/3ds-shapes
+cmake --build build/3ds-shapes           # -> build/3ds-shapes/shapes.3dsx
 
 # the test suite
 make -C psyz test-3ds                    # -> psyz/tests/psyz_tests_3ds.3dsx
@@ -44,7 +44,7 @@ Launcher. You can also send it from the Homebrew Launcher's network loader
 (press Y):
 
 ```sh
-3dslink -s build/3ds-balls/balls.3dsx              # -s: stdout comes back
+3dslink -s build/3ds-shapes/shapes.3dsx              # -s: stdout comes back
 ZTEST_3DS_ADDRESS=192.168.1.20 make -C psyz test-3ds-hw   # the test suite
 ```
 
@@ -55,7 +55,7 @@ without a display, and prints the program's debug log; stdout is mirrored
 there line by line, as well as on the bottom screen.
 
 ```sh
-tools/3ds/run.sh -t 30 -i "wait 20; shot balls" build/3ds-balls/balls.3dsx
+tools/3ds/run.sh -t 30 -i "wait 20; shot shapes" build/3ds-shapes/shapes.3dsx
 make -C psyz test-3ds-emu                # the test suite, through zrunner
 ```
 

@@ -209,8 +209,8 @@ jobs:
         run: make -C psyz test-3ds
       - name: Build a sample
         run: |
-          cmake -G Ninja -DCMAKE_TOOLCHAIN_FILE=$PWD/psyz/src/3ds/3ds.cmake -S samples/gpu_balls -B build/3ds-balls
-          cmake --build build/3ds-balls
+          cmake -G Ninja -DCMAKE_TOOLCHAIN_FILE=$PWD/psyz/src/3ds/3ds.cmake -S samples/gpu_shapes -B build/3ds-shapes
+          cmake --build build/3ds-shapes
       - name: Build the library as a port that brings its own reverb presets does
         run: |
           cmake -G Ninja -DCMAKE_TOOLCHAIN_FILE=$PWD/psyz/src/3ds/3ds.cmake -DPSYZ_SDK_REVERB_PRESETS=OFF -S psyz -B build/3ds-port

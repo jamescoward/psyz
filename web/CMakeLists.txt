@@ -48,11 +48,9 @@ endfunction()
 
 psyz_add_web_sample(gpu-hello ../samples/gpu_hello/hello.c)
 psyz_add_web_sample(gpu-shapes ../samples/gpu_shapes/shapes.c)
-psyz_add_web_sample(gpu-balls ../samples/gpu_balls/balls.c)
 psyz_add_web_sample(gpu-transparency ../samples/gpu_transp/transp.c)
 psyz_add_web_sample(gpu-horizontal-grid ../samples/gpu_horizontal_grid/horizontal_grid.c)
 psyz_add_web_sample(gs-cube ../samples/gs_cube/cube.c)
-psyz_add_web_sample(gte-diffuse ../samples/gte_diffuse/diffuse.c)
 psyz_add_web_sample(etc-pads ../samples/etc_pads/pads.c)
 
 option(PSYZ_GENERATE_WEB_PREVIEWS
@@ -99,20 +97,16 @@ if(PSYZ_GENERATE_WEB_PREVIEWS)
     set(PSYZ_WEB_SAMPLE_IDS
         gpu-hello
         gpu-shapes
-        gpu-balls
         gpu-transparency
         gpu-horizontal-grid
         gs-cube
-        gte-diffuse
         etc-pads)
     set(PSYZ_WEB_SAMPLE_TARGETS
         psyz_web_gpu-hello
         psyz_web_gpu-shapes
-        psyz_web_gpu-balls
         psyz_web_gpu-transparency
         psyz_web_gpu-horizontal-grid
         psyz_web_gs-cube
-        psyz_web_gte-diffuse
         psyz_web_etc-pads)
     set(PSYZ_WEB_PREVIEW_FILES)
     foreach(id IN LISTS PSYZ_WEB_SAMPLE_IDS)
