@@ -8,14 +8,6 @@ export const samples = [
     previewFrame: 45
   },
   {
-    id: 'gpu-balls',
-    category: 'GPU',
-    title: 'Balls',
-    description: 'Infinite balls benchmark.',
-    help: 'Q: pause, Up: increase balls, Down: decrease balls',
-    previewFrame: 45
-  },
-  {
     id: 'gpu-hello',
     category: 'GPU',
     title: 'Hello world',
