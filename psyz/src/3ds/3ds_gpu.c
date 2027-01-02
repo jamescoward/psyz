@@ -270,7 +270,22 @@ static struct {
     Thread thread;
 } later;
 static volatile int copies_done; // in this frame, by the GPU
-static int unshown;              // VSyncs since the upper screen was drawn
+
+// What the last present gave the upper screen, for Psyz_3dsSeeUpper to look at
+// in the memory that the screen shows: the only place that has every step
+// behind it.
+static struct {
+    const u8* pixels; // NULL: it wasn't drawn anew
+    bool hidden;      // in a buffer that the screen doesn't show
+    Area picture;     // where the PS1's is in it
+    int x, y;         // and where in VRAM it came from
+    int vertices, calls, flushes, commands;
+    u32 calls_before, flushes_before;
+} seen;
+static u8* hidden_pixels; // made on first use
+static bool hide_next;
+static int lose;    // Psyz_3dsLoseUpper
+static int unshown; // VSyncs since the upper screen was drawn
 
 // The sides (Psyz_3dsSetSides): what the picture leaves free on the top screen
 // shows the picture's edges mirrored, much blurred. The picture is shrunk to a
@@ -3469,7 +3484,9 @@ static void PresentTop(bool rgb24) {
     }
     const bool sides = display_enabled && (sides_inner || sides_outer) &&
                        (to.w < TOP_W || to.h < TOP_H);
-    if (sides) {
+    if (sides && hide_next && sides_there) {
+        // the sides stay as they are beside the picture that stays
+    } else if (sides) {
         UpdateSides(tex, from);
     } else {
         sides_there = false;
@@ -3486,7 +3503,11 @@ static void PresentTop(bool rgb24) {
         s.raw = true;
         s.pass = PASS_ALL;
         s.linear = to.w != from.w || to.h != from.h;
-        DrawQuad(&s, from, to);
+        if (lose != PSYZ_3DS_LOSE_LAST_STEP || !disp_x) {
+            DrawQuad(&s, from, to);
+        }
+        seen.picture = to;
+        seen.pixels = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
     }
     unshown = 0;
 }
@@ -3649,7 +3670,37 @@ int Psyz_3dsPresentLater(int layer, unsigned int vblank) {
     return 0;
 }
 
+// Copies the picture that was just drawn for the upper screen elsewhere, and
+// leaves the screen the one it has.
+static void HideTop(void) {
+    if (!hidden_pixels) {
+        hidden_pixels = linearAlloc(TOP_W * TOP_H * 3);
+    }
+    if (hidden_pixels) {
+        FlushTextures();
+        C3D_FrameSplit(GX_CMDLIST_FLUSH);
+        C3D_SyncDisplayTransfer(
+            (ctru_u32*)top_rt->frameBuf.colorBuf, GX_BUFFER_DIM(TOP_H, TOP_W),
+            (ctru_u32*)hidden_pixels, GX_BUFFER_DIM(TOP_H, TOP_W),
+            TOP_TRANSFER);
+        copies++;
+    }
+    top_rt->used = false; // or citro3d shows it
+    seen.pixels = hidden_pixels;
+    seen.hidden = true;
+}
+
+static void LoseInVram(void) {
+    if (lose == PSYZ_3DS_LOSE_IN_VRAM && !disp_x && game_w <= 320) {
+        const int x1 = disp_x + game_w, y1 = disp_y + ShownLines();
+        FillTarget(NULL, disp_x, disp_y, x1, y1, 0, 0, 0);
+        NoteGpuBlocks(disp_x, disp_y, x1 - 1, y1 - 1);
+    }
+}
+
 static void Present(void) {
+    seen.pixels = NULL;
+    seen.hidden = false;
     if (top_held && !hold_top && display_enabled) {
         top_held = false; // the PS1 shows a picture again
     }
@@ -3662,6 +3713,7 @@ static void Present(void) {
                 PresentBottom(false);
             }
             EndFrame();
+            hide_next = false; // it was meant for this one
             return;
         }
         Psyz_3dsForgetLater();
@@ -3676,10 +3728,102 @@ static void Present(void) {
             UploadStale(disp_x, 0, x1, y1 - VRAM_H);
         }
     }
+    LoseInVram();
+    if (hide_next && copies == MAX_COPIES) {
+        SyncGpu();
+        BeginFrame();
+    }
     PresentTop(rgb24);
+    if (hide_next && seen.pixels) {
+        HideTop();
+    }
+    hide_next = false;
     PresentBottom(rgb24);
+    FlushBatch();
+    seen.x = disp_x;
+    seen.y = disp_y;
+    seen.vertices = vused;
+    seen.calls = (int)(fs.draw_calls - seen.calls_before);
+    seen.flushes = (int)(fs.forced_flushes - seen.flushes_before);
+    seen.commands = (int)(C3D_GetCmdBufUsage() * 100.0f);
+    seen.calls_before = (u32)fs.draw_calls;
+    seen.flushes_before = (u32)fs.forced_flushes;
     EndFrame();
 }
+
+// Columns of the screen are rows in memory, of TOP_H pixels of 3 bytes. Adds
+// every 16th pixel of column x between lines y and y + h to what was seen.
+static void LookAtColumn(
+    const u8* pixels, int x, int y, int h, int* most, int* sum, int* count) {
+    const u8* column = pixels + x * TOP_H * 3;
+    // the CPU never writes there, so there is nothing in its cache to lose
+    svcInvalidateProcessDataCache(
+        CUR_PROCESS_HANDLE, (u32)(uintptr_t)column & ~31u, TOP_H * 3 + 32);
+    for (int line = y + 8; line < y + h; line += 16) {
+        const u8* p = column + (TOP_H - 1 - line) * 3;
+        const int light = MAX(p[0], MAX(p[1], p[2]));
+        *most = MAX(*most, light);
+        *sum += light;
+        ++*count;
+    }
+}
+
+int Psyz_3dsSeeUpper(Psyz3dsUpper* out) {
+    // from the middle outwards. Two that aren't dark are enough to know.
+    static const u8 columns[] = {7, 9, 5, 11, 3, 13, 1, 15}; // 16ths
+    enum { ENOUGH = 2, LIGHT = 32 };
+    memset(out, 0, sizeof(*out));
+    out->next_x = disp_x;
+    out->next_y = disp_y;
+    if (!is_init || !seen.pixels ||
+        gfxGetScreenFormat(GFX_TOP) != GSP_BGR8_OES) {
+        return -1;
+    }
+    BeginFrame(); // once the GPU is done with the last one
+    const Area* at = &seen.picture;
+    int sum = 0, count = 0, others = 0;
+    for (int i = 0; i < LEN(columns) && (i < ENOUGH || out->most < LIGHT);
+         i++) {
+        LookAtColumn(seen.pixels, at->x + columns[i] * at->w / 16, at->y, at->h,
+                     &out->most, &sum, &count);
+    }
+    out->mean = count ? sum / count : 0;
+    if (at->x >= 8) {
+        LookAtColumn(
+            seen.pixels, at->x / 2, 0, TOP_H, &out->sides, &others, &count);
+    }
+    out->x = seen.x;
+    out->y = seen.y;
+    out->hidden = seen.hidden;
+    out->vertices = seen.vertices;
+    out->calls = seen.calls;
+    out->flushes = seen.flushes;
+    out->commands = seen.commands;
+    out->pixels = seen.pixels;
+    return 0;
+}
+
+void Psyz_3dsHideUpper(void) { hide_next = true; }
+
+int Psyz_3dsIsDisplayBlack(void) {
+    if (!is_init || display_rgb24 || ShownWide() >= 0) {
+        return -1;
+    }
+    LoseInVram();
+    const int x1 = MIN(disp_x + game_w, VRAM_W);
+    const int y1 = MIN(disp_y + ShownLines(), VRAM_H);
+    Readback(disp_x, disp_y, x1 - disp_x, y1 - disp_y);
+    for (int y = disp_y; y < y1; y++) {
+        for (int x = disp_x; x < x1; x++) {
+            if (shadow[y * VRAM_W + x] & 0x7FFF) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+void Psyz_3dsLoseUpper(int how) { lose = how; }
 
 void Psyz_3dsPresentNow(void) {
     if (is_init || InitPlatform()) {

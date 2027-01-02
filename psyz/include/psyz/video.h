@@ -660,6 +660,55 @@ int Psyz_3dsPresentLater(int layer, unsigned int vblank);
  */
 int Psyz_3dsForgetLater(void);
 
+/** What the upper screen's last picture looks like (Psyz_3dsSeeUpper). */
+typedef struct {
+    int x, y;           // where in VRAM it came from
+    int most, mean;     // its brightness, 0 to 255, at some places of it
+    int sides;          // the most to its left, where the sides are
+    int hidden;         // Psyz_3dsHideUpper kept it from the screen
+    int next_x, next_y; // where the one comes from that the next VSync shows
+    int vertices, calls, flushes; // that its frame took
+    int commands;       // how full the command buffer was, in per cent
+    const void* pixels; // which of the framebuffers it is in
+} Psyz3dsUpper;
+
+/**
+ * @brief Look at the picture that the last VSync gave the upper screen
+ *
+ * It reads a few pixels from the framebuffer itself, after every step that the
+ * GPU takes. It waits for the GPU to be done with them, as the next drawing
+ * would.
+ *
+ * @return 0, or -1 when that VSync didn't draw the upper screen. next_x and
+ * next_y are set in either case
+ */
+int Psyz_3dsSeeUpper(Psyz3dsUpper* out);
+
+/**
+ * @brief Leave the upper screen as it is at the next VSync
+ *
+ * The picture is drawn all the same, for Psyz_3dsSeeUpper to look at. The first
+ * call takes 281 KB of linear memory.
+ */
+void Psyz_3dsHideUpper(void);
+
+/**
+ * @brief Whether VRAM is black where the next VSync's picture comes from
+ *
+ * It reads that back from the GPU, which takes some milliseconds.
+ *
+ * @return 1 or 0, or -1 when the picture doesn't come from there alone
+ */
+int Psyz_3dsIsDisplayBlack(void);
+
+/** For tests of what looks for lost pictures: lose every other one. */
+enum {
+    PSYZ_3DS_LOSE_NONE,
+    PSYZ_3DS_LOSE_LAST_STEP, // isn't drawn to the screen, from VRAM x > 0
+    PSYZ_3DS_LOSE_IN_VRAM    // is cleared in VRAM before that, at VRAM x 0
+};
+void Psyz_3dsLoseUpper(int how);
+
 /**
  * @brief Fill what the picture leaves free on the upper screen
  *
