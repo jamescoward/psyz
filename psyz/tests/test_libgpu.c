@@ -1536,6 +1536,40 @@ ZTEST(gpu, negative_draw_offset) {
     ASSERT_FRAME("negative_draw_offset", 0, 1.0f);
 }
 
+// A scrolled scene at x = 512: 512 + 600 doesn't fit the offset's 11 bits, and
+// the GPU keeps 11 bits of the sum too. The same with y.
+ZTEST(gpu, draw_offset_past_1023) {
+    // StoreImage doesn't have what was drawn beside the displayed frame
+    zskip_targets("ppsspp;psp");
+    static const short clip[2][2] = {{512, 0}, {0, 256}};
+    static const short ofs[2][2] = {{600, 112}, {160, 800}};
+    for (int i = 0; i < 2; i++) {
+        DRAWENV draw;
+        const short x = (short)-ofs[i][0], y = (short)-ofs[i][1];
+        const int at_x = clip[i][0], at_y = clip[i][1] + 8;
+        SetDefDrawEnv(&draw, clip[i][0], clip[i][1], 320, 224);
+        draw.ofs[0] = (short)(clip[i][0] + ofs[i][0]);
+        draw.ofs[1] = (short)(clip[i][1] + ofs[i][1]);
+        ClearImage(&draw.clip, 0, 0, 0);
+        PutDrawEnv(&draw);
+        SetPolyF4(&cdb->f4[i]);
+        setRGB0(&cdb->f4[i], 255, 0, 0);
+        setXYWH(&cdb->f4[i], x, y, 16, 16);
+        SetTile(&cdb->tile[i]);
+        setRGB0(&cdb->tile[i], 0, 255, 0);
+        setXY0(&cdb->tile[i], x + 16, y);
+        setWH(&cdb->tile[i], 16, 16);
+        ClearOTag(cdb->ot, OTSIZE);
+        AddPrim(cdb->ot, &cdb->f4[i]);
+        AddPrim(cdb->ot, &cdb->tile[i]);
+        DrawOTag(cdb->ot);
+        DrawSync(0);
+        zassert_s32_eq(0x001F, PixelAt(at_x + 8, at_y) & 0x7FFF);
+        zassert_s32_eq(0x03E0, PixelAt(at_x + 24, at_y) & 0x7FFF);
+        zassert_s32_eq(0, PixelAt(at_x + 40, at_y) & 0x7FFF);
+    }
+}
+
 // TODO: test is actually failing
 ZTEST(gpu, load_move_image_priority) {
     TIM_IMAGE tim;

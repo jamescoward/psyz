@@ -1616,9 +1616,6 @@ void Draw_SetAreaEnd(int x, int y) {
 }
 void Draw_SetOffset(int x, int y) {
     Draw_FlushBuffer();
-
-    x = x % VRAM_W;
-    y = y % VRAM_H;
     draw_offset.x = x;
     draw_offset.y = y;
     if (!sdl3_window && !InitPlatform()) {

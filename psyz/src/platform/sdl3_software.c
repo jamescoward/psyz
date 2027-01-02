@@ -374,9 +374,7 @@ static void Software_SetAreaStart(int x, int y) {
 
 static void Software_SetAreaEnd(int x, int y) { draw_area_end = (Point){x, y}; }
 
-static void Software_SetOffset(int x, int y) {
-    draw_offset = (Point){Sign11(x), Sign11(y)};
-}
+static void Software_SetOffset(int x, int y) { draw_offset = (Point){x, y}; }
 
 static int Software_SetHorizontalGrid(
     unsigned int source_width, unsigned int target_width) {
