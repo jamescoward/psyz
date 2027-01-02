@@ -1539,6 +1539,8 @@ ZTEST(gpu, negative_draw_offset) {
 // A scrolled scene at x = 512: 512 + 600 doesn't fit the offset's 11 bits, and
 // the GPU keeps 11 bits of the sum too. The same with y.
 ZTEST(gpu, draw_offset_past_1023) {
+    // StoreImage doesn't have what was drawn beside the displayed frame
+    zskip_targets("ppsspp;psp");
     static const short clip[2][2] = {{512, 0}, {0, 256}};
     static const short ofs[2][2] = {{600, 112}, {160, 800}};
     for (int i = 0; i < 2; i++) {
