@@ -148,7 +148,7 @@ jobs:
       - name: Install PSP toolchain
         run: |
           curl -sSfL -o pspdev.tar.gz \
-            https://github.com/pspdev/pspdev/releases/latest/download/pspdev-ubuntu-latest-x86_64.tar.gz
+            https://github.com/pspdev/pspdev/releases/download/v20261203/pspdev-ubuntu-latest-x86_64.tar.gz
           tar xf pspdev.tar.gz -C "$HOME"
           echo "PSPDEV=$HOME/pspdev" >> "$GITHUB_ENV"
           echo "$HOME/pspdev/bin" >> "$GITHUB_PATH"
