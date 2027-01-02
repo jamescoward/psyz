@@ -69,6 +69,7 @@ void Draw_SetTextureWindow(unsigned int mask_x, unsigned int mask_y,
                            unsigned int off_x, unsigned int off_y);
 void Draw_SetAreaStart(int x, int y);
 void Draw_SetAreaEnd(int x, int y);
+// Not folded to 11 bits: it can be past 1023
 void Draw_SetOffset(int x, int y);
 int Draw_SetHorizontalGrid(
     unsigned int source_width, unsigned int target_width);

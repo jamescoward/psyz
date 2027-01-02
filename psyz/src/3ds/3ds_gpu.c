@@ -2999,8 +2999,8 @@ void Draw_SetAreaEnd(int x, int y) {
 }
 
 void Draw_SetOffset(int x, int y) {
-    off_x = Sign11(x);
-    off_y = Sign11(y);
+    off_x = x;
+    off_y = y;
     aim.known = false;
 }
 

@@ -88,6 +88,28 @@ static inline int SignExtend11(int v) {
     return x & 0x400 ? x - 0x800 : x;
 }
 
+// The drawing area and offset as GP0 had them last.
+static struct {
+    int x0, y0, x1, y1, off_x, off_y;
+    int sent_x, sent_y; // the offset that the renderer has
+} drawing;
+
+// The GPU keeps 11 bits of a vertex plus the offset too, so the offset is as
+// good with 2048 more or less. The renderers add without that: they get the one
+// that brings vertices to the drawing area. An area at x = 512 with an offset
+// 600 to the right of it has 1112, which reads as -936.
+static void UpdateOffset(int always) {
+    const int x = (drawing.x0 + drawing.x1) / 2;
+    const int y = (drawing.y0 + drawing.y1) / 2;
+    const int off_x = x - SignExtend11(x - drawing.off_x);
+    const int off_y = y - SignExtend11(y - drawing.off_y);
+    if (always || off_x != drawing.sent_x || off_y != drawing.sent_y) {
+        drawing.sent_x = off_x;
+        drawing.sent_y = off_y;
+        Draw_SetOffset(off_x, off_y);
+    }
+}
+
 static void SetDrawModeBits(u32 bits, u32 mask) {
     u_long mode;
     GPU_STATUS = (GPU_STATUS & ~mask) | (bits & mask);
@@ -154,14 +176,20 @@ static void DispatchPackets(u_long* buf, int len) {
                                   (op >> 10) & 0x1F, (op >> 15) & 0x1F);
             break;
         case 0xE3:
-            Draw_SetAreaStart((int)op & 0x3FF, (int)(op >> 10) & 0x3FF);
+            drawing.x0 = (int)op & 0x3FF;
+            drawing.y0 = (int)(op >> 10) & 0x3FF;
+            Draw_SetAreaStart(drawing.x0, drawing.y0);
             break;
         case 0xE4:
-            Draw_SetAreaEnd((int)op & 0x3FF, (int)(op >> 10) & 0x3FF);
+            drawing.x1 = (int)op & 0x3FF;
+            drawing.y1 = (int)(op >> 10) & 0x3FF;
+            Draw_SetAreaEnd(drawing.x1, drawing.y1);
+            UpdateOffset(0);
             break;
         case 0xE5:
-            Draw_SetOffset(
-                SignExtend11((int)op), SignExtend11((int)(op >> 11)));
+            drawing.off_x = SignExtend11((int)op);
+            drawing.off_y = SignExtend11((int)(op >> 11));
+            UpdateOffset(1);
             break;
         case 0xE6:
             Draw_SetMask(!!(op & 1), !!(op & 2));
@@ -434,6 +462,7 @@ void Psyz_GpuDisplayCommand(unsigned int cmd) {
     switch (op) {
     case 0:
         Draw_Reset();
+        memset(&drawing, 0, sizeof(drawing));
         break;
     case 1:
         LOG_ONCE("Reset FIFO not implemented");
